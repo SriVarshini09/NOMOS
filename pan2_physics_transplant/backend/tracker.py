@@ -162,8 +162,9 @@ TRACK_HSV_LO = (172, 150, 150)
 TRACK_HSV_HI = (22, 255, 255)
 
 
-def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float, kernel: np.ndarray,
-                 prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
+def _detect_candidates(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float,
+                       kernel: np.ndarray) -> list[tuple[float, float, float, float]]:
+    """Round blobs in the ball colour band: (x, y, radius, area)."""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = _hsv_mask(hsv, lo, hi)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
@@ -187,6 +188,10 @@ def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float
         if m["m00"] <= 0:
             continue
         cands.append((m["m10"] / m["m00"], m["m01"] / m["m00"], float(rad), area))
+    return cands
+
+
+def _pick(cands: list, prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
     if not cands:
         return None
     if prev is not None and len(cands) > 1:
@@ -198,6 +203,32 @@ def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float
     return (float(best[0]), float(best[1]), float(best[2]))
 
 
+STATIC_BLOB_FRAC = 0.85  # a blob at the same spot in >= 85 % of frames is scenery, not the ball
+
+
+def _drop_static_blobs(cands: list[list]) -> list[list]:
+    """Remove ball-coloured scenery (seen live: a round gold astronaut visor bigger than the ball).
+
+    A candidate is static if some candidate sits within max(3 px, 0.25 r) of it in >= STATIC_BLOB_FRAC of the
+    frames. Static ones are removed only when a moving candidate is seen in >= MIN_DETECTIONS frames, so a
+    clip whose ball truly never moves still reports "ball never moves".
+    """
+    n = len(cands)
+    if n == 0:
+        return cands
+
+    def is_static(c) -> bool:
+        tol = max(3.0, 0.25 * c[2])
+        hits = sum(1 for fr in cands if any(math.hypot(o[0] - c[0], o[1] - c[1]) <= tol for o in fr))
+        return hits >= STATIC_BLOB_FRAC * n
+
+    flags = [[is_static(c) for c in fr] for fr in cands]
+    moving_frames = sum(1 for fl in flags if not all(fl) and fl)
+    if moving_frames < MIN_DETECTIONS or not any(any(fl) for fl in flags):
+        return cands
+    return [[c for c, st in zip(fr, fl) if not st] for fr, fl in zip(cands, flags)]
+
+
 def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_radius_px: float = 4.0) -> Track:
     """Per-frame neon-ball detection. points[i] = (x_px, y_px, radius_px) or None."""
     cap = cv2.VideoCapture(str(video_path))
@@ -207,25 +238,28 @@ def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_ra
     lo = np.array(hsv_lo, dtype=np.uint8)
     hi = np.array(hsv_hi, dtype=np.uint8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    points: list[Optional[tuple[float, float, float]]] = []
-    shifts: list[float] = []
-    prev = None
-    prev_gray = None
+    cands: list[list] = []
+    grays: list[np.ndarray] = []
     w = h = 0
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         h, w = frame.shape[:2]
-        p = _detect_ball(frame, lo, hi, min_radius_px, kernel, prev)
-        gray = cv2.cvtColor(cv2.resize(frame, (w // _FLOW_SCALE, h // _FLOW_SCALE),
-                                       interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-        shifts.append(0.0 if prev_gray is None else _background_shift(prev_gray, gray, (prev, p)))
-        prev_gray = gray
+        cands.append(_detect_candidates(frame, lo, hi, min_radius_px, kernel))
+        grays.append(cv2.cvtColor(cv2.resize(frame, (w // _FLOW_SCALE, h // _FLOW_SCALE),
+                                             interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY))
+    cap.release()
+    cands = _drop_static_blobs(cands)
+    points: list[Optional[tuple[float, float, float]]] = []
+    shifts: list[float] = []
+    prev = None
+    for i, fr in enumerate(cands):
+        p = _pick(fr, prev)
+        shifts.append(0.0 if i == 0 else _background_shift(grays[i - 1], grays[i], (prev, p)))
         points.append(p)
         if p is not None:
             prev = p
-    cap.release()
     return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points, camera_shift=shifts)
 
 

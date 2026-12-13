@@ -117,3 +117,35 @@ def test_probe_specs_carry_the_prompted_diameter():
         src = get_scenario(sid).sources[1]
         assert src.calibration.ball_diameter_m == PROBE_BALL_DIAMETER_M
         assert "25cm" in src.prompt and "perfectly still" in src.prompt
+
+
+def test_static_round_visor_bigger_than_the_ball_is_ignored(tmp_path):
+    """Second live Moon Drop: a round gold visor (bigger than the ball, in the colour band) sat still all clip.
+    The tracker started on the largest blob and stayed there ("ball never moves")."""
+    ppm, r = 250.0, 24
+    pos = _toss_positions(1.62, ppm, r, vy_mps=0.0)
+    frames_path = tmp_path / "visor.mp4"
+    frames = []
+    for (x, y) in pos:
+        f = np.full((H, W, 3), (40, 40, 40), np.uint8)
+        f[GROUND:] = (110, 110, 110)
+        cv2.circle(f, (430, 160), 28, (0, 140, 255), -1, cv2.LINE_AA)    # static orange "visor", r 28 > 24
+        cv2.circle(f, (int(round(x)), int(round(y))), r, (0, 40, 255), -1, cv2.LINE_AA)
+        frames.append(f)
+    write_mp4(frames, frames_path, fps=FPS)
+    tr = tracker.track_ball(str(frames_path))
+    hits = [(i, pt) for i, pt in enumerate(tr.points) if pt is not None]
+    assert len(hits) >= 0.95 * N
+    assert max(math.hypot(pt[0] - pos[i][0], pt[1] - pos[i][1]) for i, pt in hits) < 4.0
+
+
+def test_ball_that_never_moves_is_still_reported(tmp_path):
+    p = tmp_path / "still.mp4"
+    frames = []
+    for _ in range(N):
+        f = np.full((H, W, 3), (40, 40, 40), np.uint8)
+        cv2.circle(f, (600, 300), 20, (0, 40, 255), -1, cv2.LINE_AA)
+        frames.append(f)
+    write_mp4(frames, p, fps=FPS)
+    tr = tracker.track_ball(str(p))
+    assert sum(pt is not None for pt in tr.points) == N               # static ball kept when nothing moves
