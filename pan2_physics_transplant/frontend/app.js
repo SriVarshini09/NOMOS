@@ -109,6 +109,7 @@ async function fixtureApi(path, method, body) {
   if (path === "/api/health") return { backend: "mock", reactor_configured: false, version: "1.0" };
   if (path === "/api/scenarios") return loadFixture("scenarios.json");
   if (path === "/api/benchmark") return loadFixture("benchmark.json");
+  if (path === "/api/live-audit") return { runs: [] };
   let m = path.match(/^\/api\/scenario\/([^/]+)\/latest$/);
   if (m) {
     if (m[1] === "lunar_golf") return loadFixture("compare_lunar.json");
@@ -399,6 +400,8 @@ function tick(now) {
   if (state.tab === "console" && state.mode !== "empty") {
     drawOverlay(sides.L, clock.t, now);
     if (state.mode === "split") drawOverlay(sides.R, clock.t, now);
+  } else if (state.tab === "audit") {
+    tickAudit(now);
   }
   requestAnimationFrame(tick);
 }
@@ -514,7 +517,14 @@ function violationPoint(a) {
   return best ? { t: tv, x: best[1], y: best[2] } : null;
 }
 
-function drawOverlay(s, t, now) {
+// opts (all optional; defaults = console behaviour):
+//   showMeasured / showPredicted  override the console toggles
+//   ghost        draw the full ghost ball on this view (default: console vanilla side in split view)
+//   ghostInRange only while t is inside expected_xy's time range (no faded ghost after the end)
+//   ghostOnTop   draw the ghost ball above the first-violation marker
+//   expStroke    stroke colour of the dashed law-prediction curve
+//   flashUntil   first-violation flash deadline (performance.now() ms)
+function drawOverlay(s, t, now, opts = {}) {
   const c = s.canvas;
   const dpr = window.devicePixelRatio || 1;
   const r = displayRect(s);
@@ -529,17 +539,21 @@ function drawOverlay(s, t, now) {
   const X = (x) => r.ox + x * r.sc, Y = (y) => r.oy + y * r.sc;
   const color = statusInfo(a).color;
   const k = Math.max(0.6, Math.min(1.4, r.w / 700)); // line weight scale
+  const showPredicted = opts.showPredicted ?? state.showPredicted;
+  const showMeasured = opts.showMeasured ?? state.showMeasured;
+  const flashUntil = opts.flashUntil ?? state.flashUntil;
 
   // law prediction (dashed)
   const exp = (a.expected_xy || []).filter((p) => Array.isArray(p) && p.length >= 3);
   // ghost ball: vanilla (left, split view) side only — never on a sealed probe
-  const ghost = state.showPredicted && s.key === "L" && state.mode === "split" && !s.sealed && exp.length
-    ? interpPath(exp, t) : null;
-  if (state.showPredicted && exp.length > 1) {
+  const ghostSide = opts.ghost ?? (s.key === "L" && state.mode === "split" && !s.sealed);
+  let ghost = showPredicted && ghostSide && exp.length ? interpPath(exp, t) : null;
+  if (ghost && opts.ghostInRange && ghost.done) ghost = null;
+  if (showPredicted && exp.length > 1) {
     ctx.save();
     ctx.setLineDash([9 * k, 7 * k]);
     ctx.lineWidth = 2 * k;
-    ctx.strokeStyle = "rgba(255,255,255,0.72)";
+    ctx.strokeStyle = opts.expStroke || "rgba(255,255,255,0.72)";
     ctx.shadowColor = "rgba(0,0,0,0.8)";
     ctx.shadowBlur = 4;
     ctx.beginPath();
@@ -547,8 +561,7 @@ function drawOverlay(s, t, now) {
     ctx.stroke();
     // ghost ball at current time on the prediction
     const ep = lastAtOrBefore(exp, t);
-    const ghostSide = s.key === "L" && state.mode === "split" && !s.sealed; // full ghost ball drawn below
-    if (ep && t > exp[0][0] && !ghostSide) {
+    if (ep && t > exp[0][0] && !ghostSide) { // ghostSide: the full ghost ball is drawn below
       ctx.setLineDash([]);
       ctx.lineWidth = 1.5 * k;
       ctx.beginPath();
@@ -560,7 +573,7 @@ function drawOverlay(s, t, now) {
 
   // measured arc (glowing polyline up to now)
   const tr = (a.tracked_xy || []).filter((p) => Array.isArray(p) && p.length >= 3);
-  if (state.showMeasured && tr.length) {
+  if (showMeasured && tr.length) {
     const upto = tr.filter((p) => p[0] <= t + 1e-3);
     if (upto.length) {
       ctx.save();
@@ -585,14 +598,14 @@ function drawOverlay(s, t, now) {
   }
 
   // ghost ball: where the expected law says the ball is right now
-  if (ghost) drawGhostBall(ctx, r, k, ghost);
+  if (ghost && !opts.ghostOnTop) drawGhostBall(ctx, r, k, ghost);
 
   // first violation marker
   const vp = violationPoint(a);
-  const flashing = now < state.flashUntil;
+  const flashing = now < flashUntil;
   if (vp && (t >= vp.t - 1e-3 || flashing)) {
     const x = X(vp.x), y = Y(vp.y);
-    const pulse = flashing ? 1 + 0.35 * Math.abs(Math.sin((state.flashUntil - now) / 110)) : 1;
+    const pulse = flashing ? 1 + 0.35 * Math.abs(Math.sin((flashUntil - now) / 110)) : 1;
     ctx.save();
     ctx.strokeStyle = "#ff4d4d";
     ctx.shadowColor = "#ff2d2d";
@@ -619,6 +632,7 @@ function drawOverlay(s, t, now) {
     ctx.fillText(txt, lx + 8, ly + ph / 2 + 1);
     ctx.restore();
   }
+  if (ghost && opts.ghostOnTop) drawGhostBall(ctx, r, k, ghost); // never hidden under the violation pill
 
   drawFixMarks(ctx, r, s);
 }
@@ -677,6 +691,8 @@ function renderVerifier(s) {
   el.append(nums);
   const meterW = Math.max(280, Math.round(el.clientWidth || s.wrap.clientWidth || 600));
   el.append(h("div", { class: "ver-meter", html: meterSvg(a, meas, exp, meterW) }));
+  const tg = trainingGradeLine(a);
+  if (tg) el.append(tg);
   if (inconclusive || (a.status === "VIOLATION" && a.violation_reason)) {
     el.append(h("div", { class: "ver-reason" }, inconclusive ? h("b", {}, "Inconclusive: ") : "", a.violation_reason || (inconclusive ? "tracking or calibration failed" : "")));
   } else {
@@ -745,23 +761,28 @@ function renderCard(el, card, key, opts = {}) {
     return;
   }
   if (!card) {
+    const rej = gateRejected(opts.probe);
     el.classList.add("empty");
-    el.append(h("div", { class: "pcard-top" }, h("span", { class: "pcard-key" }, key), h("span", { class: "pcard-name", style: "color:var(--dim)" }, opts.title || "Physics Card unavailable")),
-      h("div", { class: "pcard-foot" }, h("span", { class: "pcard-world" }, opts.placeholder || "No card yet")));
+    if (rej) el.classList.add("rejected");
+    el.append(h("div", { class: "pcard-top" }, h("span", { class: "pcard-key" }, key),
+      h("span", { class: "pcard-name", style: rej ? "" : "color:var(--dim)" }, rej ? "Probe rejected as Physics Card" : (opts.title || "Physics Card unavailable"))),
+      h("div", { class: "pcard-foot" }, h("span", { class: "pcard-world", title: rej || "" }, rej ? gateReason(opts.probe) : (opts.placeholder || "No card yet"))));
     return;
   }
   const params = card.params || {};
+  const isRef = String(card.calibration_method || "").startsWith("reference");
   el.append(
     h("div", { class: "pcard-top" },
       h("span", { class: "pcard-key" }, key),
       h("span", { class: "pcard-name", title: card.notes || "" }, card.name || "Physics Card"),
-      card.frozen !== false ? h("span", { class: "lock", html: `${LOCK_SVG}FROZEN` }) : null),
+      isRef ? h("span", { class: "ref-chip", title: card.notes || "Textbook law, not measured" }, "REFERENCE") : null,
+      card.frozen !== false ? h("span", { class: "lock" + (isRef ? " lock-after" : ""), html: `${LOCK_SVG}FROZEN` }) : null),
     h("div", { class: "params" }, orderedParams(params).map((k) => paramChip(k, params[k], k === "g_mps2" || k === "decel_mps2"))),
     h("div", { class: "pcard-foot" },
       h("span", { class: "pcard-world" }, h("i", { style: `background:${worldColor(card.source_world)}` }), `${card.source_world || "—"} · ${card.law_type || "—"}`),
       h("span", {}, h("b", {}, "R² "), fmt(card.confidence_r2, 3)),
-      h("span", {}, h("b", {}, "px/m "), fmt(card.px_per_meter, 1)),
-      card.calibration_method ? h("span", { class: "calib" }, card.calibration_method) : null),
+      isRef ? null : h("span", {}, h("b", {}, "px/m "), fmt(card.px_per_meter, 1)),
+      card.calibration_method ? h("span", { class: "calib", title: card.calibration_method }, isRef ? "textbook value, not measured" : card.calibration_method) : null),
   );
   if (opts.revealed) el.classList.add("revealed");
 }
@@ -821,10 +842,103 @@ function renderCards(bundle, opts = {}) {
     else renderCard($("#cardB"), bundle.probe_card, "B", { revealed: opts.revealed });
     renderComposed(bundle, { locked: opts.hideProbe });
   } else {
-    renderCard($("#cardA"), bundle.card_a, "A", { title: sc?.sources?.[0]?.card_name, placeholder: sc?.sources?.[0]?.label });
-    renderCard($("#cardB"), bundle.card_b, "B", { title: sc?.sources?.[1]?.card_name, placeholder: sc?.sources?.[1]?.label });
+    renderCard($("#cardA"), bundle.card_a, "A", { title: sc?.sources?.[0]?.card_name, placeholder: sc?.sources?.[0]?.label, probe: bundle.probe_a });
+    renderCard($("#cardB"), bundle.card_b, "B", { title: sc?.sources?.[1]?.card_name, placeholder: sc?.sources?.[1]?.label, probe: bundle.probe_b });
     renderComposed(bundle);
   }
+}
+
+// ------------------------------------------------------------------ probe card gating + Verified Reference Cards
+// training_grade: can this clip's measurement be trusted as a PAN-3 label? (null = audited before the gate existed)
+function trainingGradeLine(a) {
+  if (!a || a.training_grade === null || a.training_grade === undefined) return null;
+  const how = a.track_method === "motion" ? "tracked by motion" : "tracked by colour";
+  if (a.training_grade) return h("div", { class: "tgrade good", title: "No second ball, no pop-in or teleport, clean fit, confirmed scale" },
+    h("b", {}, "Training grade"), ` · ${how}`);
+  return h("div", { class: "tgrade bad" }, h("b", {}, "Not training grade"), ` · ${how} — `, (a.quality_issues || []).slice(0, 2).join("; "));
+}
+
+// card_gate: "accepted" | "rejected: <why>" | null (not a gated probe)
+const gateRejected = (a) => (typeof a?.card_gate === "string" && a.card_gate.startsWith("rejected")) ? a.card_gate : null;
+const gateReason = (a) => String(a?.card_gate || "").replace(/^rejected:\s*/, "")
+  .replace(/\b([a-z]+_[a-z0-9_]+)\b/g, (m) => (PARAM_META[m] ? PARAM_META[m].sym : m)) || "violates the known law";
+
+// GET /api/reference-card/{scenario}/{key}: Promise<PhysicsCard | null> (null = no known law / unavailable)
+const refCardCache = new Map();
+function referenceCard(scenarioId, key) {
+  const id = `${scenarioId}/${key}`;
+  if (!refCardCache.has(id)) {
+    const p = api(`/api/reference-card/${encodeURIComponent(scenarioId)}/${encodeURIComponent(key)}`)
+      .then((c) => (c && c.params ? c : null))
+      .catch((e) => { if (e.status !== 404) refCardCache.delete(id); return null; });
+    refCardCache.set(id, p);
+  }
+  return refCardCache.get(id);
+}
+const REF_LAW_KEYS = ["g_mps2", "decel_mps2", "restitution_e", "roll_decel_mps2"];
+// "Moon g = 1.62 m/s²"
+function referenceLawText(card) {
+  const world = String(card?.source_world || "");
+  const W = world ? world[0].toUpperCase() + world.slice(1) : "";
+  const p = card?.params || {};
+  const keys = orderedParams(p).filter((k) => REF_LAW_KEYS.includes(k));
+  const law = (keys.length ? keys : orderedParams(p)).map((k) => `${paramSym(k)} = ${paramText(k, p[k])}`).join(", ");
+  return `${W ? W + " " : ""}${law}`.trim();
+}
+const referenceButtonLabel = (card) => `Use Verified Reference Card (${referenceLawText(card)})`;
+
+// One row per rejected probe of a compare bundle: reason, PAN-3 export, "use reference card" action.
+function gateRows(bundle, { compact = false } = {}) {
+  if (!bundle || bundle.kind === "mystery") return [];
+  const sc = scenarioById(bundle.scenario_id);
+  const rows = [];
+  for (const key of ["A", "B"]) {
+    const probe = bundle[`probe_${key.toLowerCase()}`];
+    if (!gateRejected(probe)) continue;
+    const src = sc?.sources?.find((s) => s.key === key);
+    const btn = h("button", { class: "btn btn-sm btn-ref", type: "button", disabled: true, title: "Checking for a Verified Reference Card…" }, "Use Verified Reference Card…");
+    referenceCard(bundle.scenario_id, key).then((card) => {
+      if (!card) { btn.remove(); return; }
+      btn.textContent = referenceButtonLabel(card);
+      btn.title = `${card.name}: ${card.notes || "textbook law"} — re-runs the compare with source ${key} grounded on it (no new probe)`;
+      btn.dataset.ready = "1";
+      btn.disabled = state.jobRunning;
+      btn.addEventListener("click", () => runLive({ referenceCards: [key], scenarioId: bundle.scenario_id, seed: bundle.seed }));
+    });
+    rows.push(h("div", { class: "gate-row" + (compact ? " compact" : "") },
+      h("div", { class: "gate-text" },
+        h("span", { class: "gate-title" }, `Probe ${key}${src ? " (" + src.label + ")" : ""} rejected as Physics Card`),
+        h("span", { class: "gate-why", title: probe.card_gate }, gateReason(probe))),
+      h("div", { class: "gate-actions" },
+        probe.rejected_sample_url
+          ? h("a", { class: "btn btn-sm btn-danger", href: probe.rejected_sample_url, download: `pan3_rejected_${probe.run_id}.json` }, "Export as PAN-3 Rejected Sample")
+          : null,
+        btn)));
+  }
+  return rows;
+}
+
+function renderGate(bundle) {
+  const el = $("#gateStrip");
+  const rows = gateRows(bundle);
+  el.innerHTML = "";
+  el.hidden = !rows.length;
+  if (rows.length) el.append(...rows);
+  fitSoon();
+}
+
+// "Ground B on Verified Reference Card" toggle next to Run Live: only when the scenario's B has a known law
+async function renderRefToggle() {
+  const wrap = $("#refChkWrap");
+  const sc = currentScenario();
+  wrap.hidden = true;
+  if (!sc || sc.kind === "mystery") return;
+  const id = sc.id;
+  const card = await referenceCard(id, "B");
+  if (state.scenarioId !== id) return;
+  wrap.hidden = !card;
+  if (card) wrap.title = `${card.name}: ${referenceLawText(card)} — textbook law instead of a live probe of source B`;
+  else $("#refChk").checked = false;
 }
 
 function snapCards() {
@@ -1091,6 +1205,7 @@ function loadBundle(bundle, { animate = true, story = false, keepView = false } 
   renderExport(bundle);
   renderMeta(bundle);
   renderCaptions(bundle);
+  renderGate(bundle);
   if (bundle?.seed != null) $("#seedInput").value = bundle.seed;
   if (keepView && bundle) {
     if (bundle.kind === "mystery" && state.mode === "probe") {
@@ -1130,11 +1245,13 @@ async function selectScenario(id) {
   const sc = scenarioById(id);
   $("#derivationPop").hidden = true;
   $("#composedBadge").setAttribute("aria-expanded", "false");
+  renderRefToggle();
   const cached = state.bundles.get(id);
   if (cached) loadBundle(cached, { animate: true });
   else {
     state.bundle = null;
     renderCards(null);
+    renderGate(null);
     renderExport(null);
     renderMeta(null);
     renderCaptions(null);
@@ -1175,6 +1292,17 @@ function renderJob(title, job, err) {
       h("div", {}, s.name, s.detail ? h("span", { class: "detail" }, s.detail) : null))));
   p.append(head, (job?.steps || []).length ? steps : h("div", { class: "job-foot" }, "Waiting for the backend…"));
   if (job?.error || err) p.append(h("div", { class: "job-err" }, job?.error || err));
+  // probe card gating on the job result (compare bundle, or a {card, audit} probe result)
+  const res = job?.status === "done" ? job.result : null;
+  if (res) {
+    let gb = res.kind === "compare" ? res : null;
+    if (!gb && res.audit && gateRejected(res.audit)) {
+      const m = String(res.audit.label || "").match(/^(.+)-probe([AB])$/);
+      if (m) gb = { kind: "compare", scenario_id: m[1], seed: res.audit.seed, [`probe_${m[2].toLowerCase()}`]: res.audit };
+    }
+    const rows = gateRows(gb, { compact: true });
+    if (rows.length) p.append(h("div", { class: "job-gate" }, rows));
+  }
   if (job?.job_id) p.append(h("div", { class: "job-foot" }, `job ${job.job_id}`));
 }
 
@@ -1204,32 +1332,41 @@ function setRunning(on) {
   $("#runBtn").disabled = on;
   $("#runBtn").textContent = on ? "Running…" : "Run Live";
   $("#socialBtn").disabled = on;
+  for (const b of document.querySelectorAll(".btn-ref[data-ready]")) b.disabled = on;
   const bb = $("#benchRunBtn");
   if (bb) { bb.disabled = on; bb.textContent = on ? "Running…" : "Run benchmark"; }
 }
 
-async function runLive() {
+// opts.referenceCards: ground these sources on Verified Reference Cards (the "use reference card" action;
+// forces reuse_cards: true). Without it, the Run Live toggle may add ["B"].
+async function runLive(opts = {}) {
   if (state.jobRunning) return;
-  const sc = currentScenario();
+  if (opts instanceof Event) opts = {};
+  const sc = opts.scenarioId ? scenarioById(opts.scenarioId) : currentScenario();
   if (!sc) return;
-  const seed = Math.max(0, parseInt($("#seedInput").value, 10) || sc.default_seed || 1000);
-  const reuse = !$("#reprobeChk").checked;
+  const seed = isNum(opts.seed) ? opts.seed : Math.max(0, parseInt($("#seedInput").value, 10) || sc.default_seed || 1000);
   const mystery = sc.kind === "mystery";
-  const title = `${mystery ? "Chained probe → shot" : "Compare"} · ${sc.title} · seed ${seed}${reuse ? "" : " · re-probe"}`;
+  let refs = Array.isArray(opts.referenceCards) ? opts.referenceCards.slice() : null;
+  const reuse = refs ? true : !$("#reprobeChk").checked;
+  if (!refs && !mystery && !$("#refChkWrap").hidden && $("#refChk").checked) refs = ["B"];
+  const refTxt = refs?.length ? ` · reference card ${refs.join("+")}` : "";
+  const title = `${mystery ? "Chained probe → shot" : "Compare"} · ${sc.title} · seed ${seed}${reuse ? "" : " · re-probe"}${refTxt}`;
   setRunning(true);
   renderJob(title, { status: "running", steps: [] });
   if (mystery) { setBanner("probing", state.bundle); }
   try {
+    const body = { scenario_id: sc.id, seed, reuse_cards: reuse };
+    if (refs?.length) body.reference_cards = refs;
     const { job_id } = mystery
       ? await api("/api/run-mystery-chain", { method: "POST", body: { seed, reuse_cards: reuse } })
-      : await api("/api/run-compare", { method: "POST", body: { scenario_id: sc.id, seed, reuse_cards: reuse } });
+      : await api("/api/run-compare", { method: "POST", body });
     if (!job_id) throw new ApiError(500, "backend returned no job_id");
     const job = await pollJob(job_id, title);
     if (!job.result) throw new ApiError(500, "job finished without a result");
     if (state.scenarioId === sc.id) loadBundle(job.result, { animate: true, story: mystery });
     else state.bundles.set(sc.id, job.result);
     toast(`${sc.title}: run complete`, "ok", 3000);
-    setTimeout(() => { if (!state.jobRunning) $("#jobPanel").hidden = true; }, 4000);
+    setTimeout(() => { if (!state.jobRunning && !$("#jobPanel .gate-row")) $("#jobPanel").hidden = true; }, 4000);
   } catch (e) {
     toast(`Run failed: ${e.message}`);
     renderJob(title, e.job || { status: "error", steps: [] }, e.job ? null : e.message);
@@ -1515,7 +1652,10 @@ async function showTab(tab) {
   for (const b of document.querySelectorAll(".tab")) b.classList.toggle("active", b.dataset.tab === tab);
   $("#consoleView").hidden = tab !== "console";
   $("#benchView").hidden = tab !== "benchmark";
+  $("#auditView").hidden = tab !== "audit";
+  if (tab !== "audit") pauseAuditVideos();
   if (tab === "benchmark") { pause(); await loadBenchmark(); }
+  else if (tab === "audit") { pause(); await loadLiveAudit(); }
   else fitSoon();
 }
 
@@ -1617,6 +1757,326 @@ async function runBenchmark() {
     renderJob(title, e.job || { status: "error", steps: [] }, e.job ? null : e.message);
   } finally {
     setRunning(false);
+  }
+}
+
+// ------------------------------------------------------------------ Real FastPAN2 Audit tab
+// Live (reactor) clips only, each with its own player. Overlay = the console's drawOverlay():
+// measured arc + dashed cyan known-law path (expected_xy) + cyan ghost ball where the known law puts the ball now.
+const liveAudit = { runs: null, cards: [], sig: "" };
+
+const PLAIN_FAULT = {
+  PERCEPTUAL_MMDIT: { label: "renderer ignored the plan", cls: "mmdit",
+    tip: "PAN 2's LLM plan had the right physics; the MMDiT renderer did not follow it." },
+  CONCEPTUAL_LLM: { label: "plan was wrong", cls: "llm",
+    tip: "PAN 2's LLM plan itself scripted the wrong physics; the renderer drew a wrong plan." },
+  TRACKING: { label: "tracking failed", cls: "tracking",
+    tip: "The tracker could not measure this clip reliably, so no physics claim is made." },
+};
+const PLAY_SVG = `<svg class="i-play" viewBox="0 0 24 24" width="18" height="18"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg><svg class="i-pause" viewBox="0 0 24 24" width="18" height="18"><path d="M6 4h4.5v16H6zM13.5 4H18v16h-4.5z" fill="currentColor"/></svg>`;
+
+// primary param, measured, known, SIGNED error % (physics_error_pct is absolute: never shown signed)
+function auditNums(a) {
+  const pp = a?.primary_param || "";
+  const meas = a?.measured_params?.[pp], exp = a?.expected_params?.[pp];
+  const err = isNum(meas) && isNum(exp) && exp !== 0 ? ((meas - exp) / exp) * 100 : null;
+  return { pp, meas, exp, err };
+}
+function knownWorldName(pp, v) {
+  if (pp !== "g_mps2" || !isNum(v)) return "";
+  if (Math.abs(v - 1.62) <= 0.08) return "Moon";
+  if (Math.abs(v - 9.81) <= 0.3) return "Earth";
+  return "";
+}
+const runIdAsc = (x, y) => String(x.run_id).localeCompare(String(y.run_id));
+function liveRunTitle(r) {
+  const label = String(r.label || r.audit?.label || r.run_id || "");
+  const m = label.match(/^(.+)-probe([AB])$/);
+  const src = m ? scenarioById(m[1])?.sources?.find((s) => s.key === m[2]) : null;
+  if (src) return `${src.label} probe`;
+  const t = label.replace(/[-_]+/g, " ").trim();
+  return t ? t[0].toUpperCase() + t.slice(1) : "Live clip";
+}
+
+// Largest overshoot + largest undershoot first (the contrast), then newest first.
+function orderLiveRuns(runs) {
+  const newest = runs.slice().sort((x, y) => runIdAsc(y, x));
+  const errOf = (r) => auditNums(r.audit).err;
+  const measured = newest.filter((r) => r.audit?.status === "VIOLATION" && isNum(errOf(r)));
+  const over = measured.filter((r) => errOf(r) > 0).sort((x, y) => errOf(y) - errOf(x))[0];
+  const under = measured.filter((r) => errOf(r) < 0).sort((x, y) => errOf(x) - errOf(y))[0];
+  const lead = [over, under].filter(Boolean);
+  return [...lead, ...newest.filter((r) => !lead.includes(r))];
+}
+
+// "3 live Moon Drop probes: g = 1.21, 4.87, 0.82 m/s² vs known 1.62 — PAN 2 does not hold lunar gravity even in a drop"
+function liveSummary(runs) {
+  const groups = new Map();
+  for (const r of runs.slice().sort(runIdAsc)) {
+    const a = r.audit;
+    if (!a || a.status === "INCONCLUSIVE") continue;
+    const n = auditNums(a);
+    if (!isNum(n.meas) || !isNum(n.exp)) continue;
+    const gk = `${n.pp}|${a.law_type}|${n.exp}`;
+    if (!groups.has(gk)) groups.set(gk, { ...n, law: a.law_type, runs: [] });
+    groups.get(gk).runs.push(r);
+  }
+  const lines = [];
+  const sorted = [...groups.values()].sort((x, y) => y.runs.length - x.runs.length);
+  for (const g of sorted) {
+    const k = g.runs.length;
+    const world = knownWorldName(g.pp, g.exp);
+    const kind = `${world ? world + " " : ""}${g.law === "gravity" ? "Drop " : ""}probe${k === 1 ? "" : "s"}`;
+    const vals = g.runs.map((r) => fmt(auditNums(r.audit).meas)).join(", ");
+    const unit = paramUnit(g.pp);
+    const nViol = g.runs.filter((r) => r.audit.status === "VIOLATION").length;
+    const nOk = g.runs.filter((r) => r.audit.status === "VERIFIED").length;
+    let verdict;
+    if (nViol === k) {
+      verdict = world === "Moon" && g.law === "gravity" ? "PAN 2 does not hold lunar gravity even in a drop"
+        : `PAN 2 misses the known law in ${k === 1 ? "it" : "all " + k}`;
+    } else if (nOk === k) verdict = `all within ±${TOL_PCT}% of the known law`;
+    else verdict = `${nOk} of ${k} within ±${TOL_PCT}%`;
+    lines.push({ text: `${k} live ${kind}: ${paramSym(g.pp)} = ${vals}${unit ? " " + unit : ""} vs known ${fmt(g.exp)} — ${verdict}`, bad: nViol > 0 });
+  }
+  const inc = runs.filter((r) => r.audit?.status === "INCONCLUSIVE");
+  if (inc.length) {
+    lines.push({ text: `${inc.length} more live clip${inc.length === 1 ? "" : "s"} inconclusive (${inc.map(liveRunTitle).join(", ")}): tracking failed, no physics claim`, minor: true });
+  }
+  return lines;
+}
+
+function parsePlan(caption) {
+  const s = String(caption || "").trim();
+  if (!s) return null;
+  if (s[0] === "{") {
+    try {
+      const j = JSON.parse(s);
+      if (Array.isArray(j?.events)) return { events: j.events };
+    } catch { /* not JSON: plain text */ }
+  }
+  return { text: s };
+}
+const rangeText = (r) => String(r ?? "").replace(/\s*to\s*/i, "–").trim() + (r != null && !/s$/.test(String(r)) ? " s" : "");
+
+function liveClipDur(c) {
+  const v = c.video, a = c.audit;
+  if (isNum(v.duration) && v.duration > 0) return v.duration;
+  if (isNum(a?.n_frames) && a.n_frames > 1 && isNum(a.fps) && a.fps > 0) return (a.n_frames - 1) / a.fps;
+  return 5;
+}
+
+function buildLiveCard(r, idx) {
+  const a = r.audit || {};
+  const inconclusive = a.status === "INCONCLUSIVE";
+  const n = auditNums(a);
+  const video = h("video", { muted: true, playsinline: true, preload: "auto", loop: true });
+  video.muted = true;
+  const canvas = h("canvas", { class: "overlay" });
+  const ph = h("div", { class: "vplaceholder", hidden: true });
+  const wrap = h("div", { class: "awrap" }, video, ph, canvas);
+  const c = { key: `live${idx}`, run: r, audit: a, video, canvas, wrap, ph, inconclusive, flashUntil: 0, dragging: false, failed: false };
+  if (a.clip_url) {
+    video.addEventListener("error", () => {
+      if (!video.getAttribute("src")) return;
+      c.failed = true;
+      ph.hidden = false;
+      ph.textContent = "Clip unavailable — replaying tracked audit data";
+    });
+    video.src = a.clip_url;
+  } else {
+    ph.hidden = false;
+    ph.textContent = "No clip URL in audit";
+  }
+
+  // per-clip transport
+  const playBtn = h("button", { class: "btn btn-icon btn-icon-sm", type: "button", title: "Play / Pause", "aria-label": "Play / Pause", html: PLAY_SVG });
+  playBtn.addEventListener("click", () => {
+    if (video.paused) { for (const o of liveAudit.cards) if (o !== c) o.video.pause(); video.play().catch(() => {}); }
+    else video.pause();
+  });
+  const scr = h("input", { type: "range", min: "0", max: "1000", step: "1", value: "0", "aria-label": "Scrub" });
+  scr.addEventListener("input", () => {
+    c.dragging = true;
+    try { video.currentTime = (Number(scr.value) / 1000) * liveClipDur(c); } catch { /* not loaded */ }
+  });
+  const endDrag = () => { c.dragging = false; };
+  scr.addEventListener("change", endDrag);
+  scr.addEventListener("pointerup", endDrag);
+  const tc = h("span", { class: "timecode mono" }, "0.00 / 0.00 s");
+  const rates = h("div", { class: "seg-mini" }, [0.25, 0.5, 1].map((v) => {
+    const b = h("button", { type: "button", class: v === 1 ? "on" : "" }, `${v}×`);
+    b.addEventListener("click", () => {
+      video.playbackRate = v;
+      for (const x of rates.children) x.classList.toggle("on", x === b);
+    });
+    return b;
+  }));
+  const fv = !inconclusive && a.status === "VIOLATION" && isNum(a.first_violation_s)
+    ? h("button", { class: "btn btn-sm btn-danger", type: "button", title: "Freeze at the first violation" }, `First violation ${fmt(a.first_violation_s)} s`)
+    : null;
+  fv?.addEventListener("click", () => {
+    video.pause();
+    try { video.currentTime = a.first_violation_s; } catch { /* ignore */ }
+    c.flashUntil = performance.now() + 1800;
+  });
+  Object.assign(c, { playBtn, scr, tc });
+
+  // chips
+  const si = { VIOLATION: "violation", VERIFIED: "verified", INCONCLUSIVE: "inconclusive" }[a.status] || "none";
+  const pf = PLAIN_FAULT[a.fault_source];
+  const chips = h("div", { class: "achips" },
+    h("span", { class: `chip chip-sm chip-${si}` }, a.status || "UNKNOWN"),
+    a.earth_prior_drift ? h("span", { class: "chip chip-sm chip-drift", title: "The clip drifted back towards Earth gravity" }, "EARTH-PRIOR DRIFT") : null,
+    pf ? h("span", { class: `fault fault-${pf.cls}`, "data-tip": pf.tip, tabindex: "0" }, h("span", { class: "fk" }, "FAULT"), pf.label) : null);
+
+  // headline numbers (signed error)
+  let headline = null;
+  if (!inconclusive && isNum(n.meas)) {
+    const sym = paramSym(n.pp), unit = paramUnit(n.pp);
+    const ok = isNum(n.err) && Math.abs(n.err) <= TOL_PCT;
+    headline = h("div", { class: "aheadline mono" },
+      h("span", { class: "lbl" }, `Measured ${sym} = `), h("b", { class: ok ? "ok" : "bad" }, fmt(n.meas)), unit ? ` ${unit}` : "",
+      isNum(n.exp) ? h("span", { class: "sep" }, "·") : null,
+      isNum(n.exp) ? h("span", {}, h("span", { class: "lbl" }, "Known "), `${fmt(n.exp)}${unit ? " " + unit : ""}`) : null,
+      isNum(n.err) ? h("span", { class: "sep" }, "·") : null,
+      isNum(n.err) ? h("span", {}, h("span", { class: "lbl" }, "error "), h("b", { class: ok ? "ok" : "bad" }, `${n.err >= 0 ? "+" : ""}${fmt(n.err, 1)}%`)) : null);
+  }
+
+  // card gate
+  let gate = null;
+  if (gateRejected(a)) gate = h("div", { class: "agate bad" }, h("b", {}, "Rejected as Physics Card"), ` — ${gateReason(a)}`);
+  else if (a.card_gate === "accepted") gate = h("div", { class: "agate good" }, h("b", {}, "Accepted"), " as Physics Card");
+
+  const reason = a.violation_reason
+    ? h("div", { class: "areason" }, inconclusive ? h("b", {}, "Inconclusive: ") : null, a.violation_reason,
+      inconclusive ? " — no physics claim is made for this clip." : null)
+    : (inconclusive ? h("div", { class: "areason" }, h("b", {}, "Inconclusive: "), "tracking or calibration failed — no physics claim is made.") : null);
+
+  const grade = trainingGradeLine(a);
+
+  const rej = r.rejected_sample_url || a.rejected_sample_url;
+  const exportLink = rej ? h("a", { class: "btn btn-sm btn-danger", href: rej, download: `pan3_rejected_${r.run_id}.json`, title: "Download this clip as a PAN-3 rejected (negative) sample" }, "Export as PAN-3 Rejected Sample") : null;
+  const thumbCap = r.starting_frame_composited ? "Frame 0: NASA photo, ball painted in (demo, not training data)" : "Frame 0: shared by both arms";
+  const thumb = a.starting_image_url
+    ? h("a", { class: "athumb", href: a.starting_image_url, target: "_blank", rel: "noopener", title: "Open frame 0" },
+      h("img", { src: a.starting_image_url, alt: thumbCap, loading: "lazy" }), h("span", {}, thumbCap))
+    : null;
+
+  const meta = [
+    a.calibration_method ? `calibration: ${a.calibration_method}` : null,
+    isNum(a.fit_r2) ? `fit R² ${fmt(a.fit_r2, 3)}` : null,
+    isNum(a.detection_ratio) ? `detected ${Math.round(a.detection_ratio * 100)}%` : null,
+    a.seed != null ? `seed ${a.seed}` : null,
+    r.label || a.label ? `run ${r.label || a.label}` : null,
+  ].filter(Boolean).join("  ·  ");
+
+  // PAN 2 plan (LLM caption)
+  const plan = parsePlan(a.llm_caption);
+  let planBox = null;
+  if (plan) {
+    const body = plan.events
+      ? h("ol", { class: "aplan-events" }, plan.events.map((e) => h("li", {},
+        h("span", { class: "t mono" }, rangeText(e?.time_range_sec)), String(e?.event_description ?? ""))))
+      : h("div", { class: "aplan-text" }, plan.text);
+    planBox = h("details", { class: "aplan" },
+      h("summary", {}, "PAN 2 plan (LLM caption)", a.rewrite_status ? h("span", { class: "dimmed" }, ` · rewrite: ${a.rewrite_status}`) : null),
+      body,
+      a.prompt ? h("div", { class: "aplan-prompt" }, h("span", { class: "cap-label" }, "PROMPT SENT"), h("div", { class: "cap-prompt" }, a.prompt)) : null);
+  }
+
+  c.el = h("article", { class: `acard acard-${si}`, "data-run": r.run_id },
+    h("div", { class: "acard-head" }, h("div", { class: "atitle", title: r.run_id }, liveRunTitle(r)), chips),
+    wrap,
+    h("div", { class: "amini" }, playBtn, scr, tc, rates, fv),
+    headline, gate, grade, reason,
+    (exportLink || thumb) ? h("div", { class: "aactions" }, exportLink, thumb) : null,
+    meta ? h("div", { class: "ameta mono", title: meta }, meta) : null,
+    planBox);
+  return c;
+}
+
+function renderLiveAudit(runs) {
+  const v = $("#auditView");
+  pauseAuditVideos();
+  for (const c of liveAudit.cards) { c.video.removeAttribute("src"); c.video.load(); }
+  liveAudit.cards = [];
+  v.innerHTML = "";
+  v.append(liveAuditHead(runs));
+  if (!runs.length) {
+    v.append(h("div", { class: "empty-state" }, h("h2", {}, "No live clips yet"),
+      h("p", {}, "Live FastPAN2 (reactor) clips appear here with their physics audits once they have been rendered and tracked.")));
+    return;
+  }
+  const sum = liveSummary(runs);
+  if (sum.length) v.append(h("div", { class: "asummary" }, sum.map((l) => h("div", { class: l.minor ? "minor" : l.bad ? "bad" : "good" }, l.text))));
+  v.append(h("div", { class: "alegend" },
+    h("span", {}, h("i", { class: "sw sw-measured-red" }), "measured arc (tracked ball)"),
+    h("span", {}, h("i", { class: "sw sw-law-cyan" }), "known-law path from the measured release"),
+    h("span", {}, h("i", { class: "sw-ghost" }), "ghost ball: where the known law puts the ball now")));
+  const grid = h("div", { class: "agrid" });
+  orderLiveRuns(runs).forEach((r, i) => {
+    const c = buildLiveCard(r, i);
+    liveAudit.cards.push(c);
+    grid.append(c.el);
+  });
+  v.append(grid);
+}
+
+function liveAuditHead(runs) {
+  return h("div", { class: "bench-head" },
+    h("div", {},
+      h("h2", {}, "Real FastPAN2 Physics Audit", h("span", { class: "h2-sub" }, " — live clips from reactor/fast-pan2, measured by the same tracker")),
+      h("div", { class: "sub" }, runs ? `${runs.length} live clip${runs.length === 1 ? "" : "s"} · known law vs what PAN 2 rendered` : "loading live clips…")),
+    h("div", { class: "spacer" }),
+    h("button", { class: "btn", type: "button", onclick: () => loadLiveAudit(true) }, "Refresh"));
+}
+
+async function loadLiveAudit(force = false) {
+  const v = $("#auditView");
+  if (!liveAudit.runs) {
+    v.innerHTML = "";
+    v.append(liveAuditHead(null), h("div", { class: "empty-state" }, h("div", { class: "spinner" }), h("p", {}, "Loading live audits…")));
+  }
+  try {
+    const d = await api("/api/live-audit");
+    const runs = Array.isArray(d?.runs) ? d.runs.filter((r) => r && r.audit) : [];
+    const sig = JSON.stringify(runs.map((r) => [r.run_id, r.audit?.status, r.audit?.measured_params, r.audit?.card_gate]));
+    if (force || sig !== liveAudit.sig || !liveAudit.cards.length) {
+      liveAudit.runs = runs;
+      liveAudit.sig = sig;
+      renderLiveAudit(runs);
+    }
+  } catch (e) {
+    toast(`Live audit: ${e.message}`);
+    if (!liveAudit.runs) {
+      v.innerHTML = "";
+      v.append(liveAuditHead(null), h("div", { class: "empty-state" }, h("h2", {}, "Live audit unavailable"), h("p", {}, e.message)));
+    }
+  }
+}
+
+function pauseAuditVideos() {
+  for (const c of liveAudit.cards) if (!c.video.paused) c.video.pause();
+}
+
+function tickAudit(now) {
+  const vh = window.innerHeight;
+  for (const c of liveAudit.cards) {
+    const v = c.video;
+    const d = liveClipDur(c);
+    const t = v.currentTime || 0;
+    c.playBtn.classList.toggle("playing", !v.paused);
+    if (!c.dragging) c.scr.value = String(Math.round((t / (d || 1)) * 1000));
+    c.tc.textContent = `${fmt(t)} / ${fmt(d)} s`;
+    const br = c.wrap.getBoundingClientRect();
+    if (br.bottom < 0 || br.top > vh) continue; // off-screen: skip the canvas work
+    drawOverlay(c, t, now, {
+      // INCONCLUSIVE: no physics claim, so no arc and no ghost
+      showMeasured: !c.inconclusive, showPredicted: !c.inconclusive,
+      ghost: !c.inconclusive, ghostInRange: true, ghostOnTop: true,
+      expStroke: "rgba(56,225,255,0.85)", flashUntil: c.flashUntil,
+    });
   }
 }
 

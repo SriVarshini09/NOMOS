@@ -13,6 +13,7 @@ schemas.VideoResult.  Neither writes audit.json (the pipeline does).
 from __future__ import annotations
 
 import json
+import threading
 import logging
 import math
 import time
@@ -58,6 +59,44 @@ class PAN2Client(ABC):
     @abstractmethod
     def generate(self, prompt: str, seconds: int = 5, seed: int = 1000,
                  starting_image: Optional[str] = None, label: str = "") -> VideoResult: ...
+
+
+# =====================================================================================
+# live credit cap: data/live_budget.json {"remaining": N, "log": [...]} (absent file = no cap)
+# =====================================================================================
+_BUDGET_LOCK = threading.Lock()
+
+
+def live_budget_path() -> Path:
+    return Path(config.DATA_DIR) / "live_budget.json"
+
+
+def live_budget() -> Optional[int]:
+    p = live_budget_path()
+    if not p.exists():
+        return None
+    try:
+        return int(json.loads(p.read_text(encoding="utf-8")).get("remaining", 0))
+    except Exception:
+        return 0                                  # unreadable ledger = spend nothing
+
+
+def spend_live_budget(label: str) -> None:
+    """Take one live generation from the ledger BEFORE the paid POST; refuse at zero."""
+    with _BUDGET_LOCK:
+        p = live_budget_path()
+        if not p.exists():
+            return
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            raise PAN2Error("live budget ledger unreadable — refusing to spend a live generation")
+        left = int(doc.get("remaining", 0))
+        if left <= 0:
+            raise PAN2Error("live generation budget used up (data/live_budget.json) — no paid call made")
+        doc["remaining"] = left - 1
+        doc.setdefault("log", []).append({"at": config.now_iso(), "label": label, "remaining_after": left - 1})
+        p.write_text(json.dumps(doc, indent=1), encoding="utf-8")
 
 
 # =====================================================================================
@@ -1182,6 +1221,8 @@ class ReactorPAN2Client(PAN2Client):
                  clock: Callable[[], float] = time.monotonic, timeout_s: float = 900.0,
                  default_poll_s: float = 5.0, max_retries: int = 6, request_timeout_s: float = 120.0):
         import httpx  # local import so the mock path never needs it
+        # only a client on the real network spends live credits (tests inject a fake transport / http client)
+        self._metered = http_client is None and transport is None
 
         self._httpx = httpx
         self._api_key = (api_key if api_key is not None else config.reactor_api_key()).strip()
@@ -1297,6 +1338,8 @@ class ReactorPAN2Client(PAN2Client):
         if not self._api_key:
             raise PAN2Error("REACTOR_API_KEY is not set: cannot call live PAN 2 (set it in .env or use "
                             "PAN2_BACKEND=mock)")
+        if self._metered:
+            spend_live_budget(label)
         run_id = config.new_run_id(label or "pan2", seed)
         rd = config.run_dir(run_id)
         file_id, used_image = None, None

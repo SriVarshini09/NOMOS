@@ -109,6 +109,29 @@ renders a 1280x720 H.264 MP4 into `data/exports/`:
 
 Mock data is always tagged SYNTHETIC.
 
+## Training-grade data (PAN-3)
+
+A wrong label is worse than no sample. A clip only becomes a PAN-3 pair or rejected sample when its measurement
+can be trusted (`audit.training_grade`, reasons in `audit.quality_issues`):
+
+- **Natural ball.** Live prompts use a regulation white golf ball, not a neon prop. The tracker finds it by
+  **motion** (median background + tracklets on the locked-off camera) and keeps the colour tracker only when it
+  follows the object that actually travels. Known-answer clips (5 px white ball, grain, rocks, swaying astronaut)
+  measure g = 1.623 for a true 1.62 and 9.78 for a true 9.81 (`tests/test_natural_ball.py`).
+- **Quality gate.** Not training grade if there is a second moving ball, a ball that pops in mid-shot, a teleport,
+  strong depth motion (size change > 1.4×), camera drift, < 80 % tracking, fit R² < 0.98, or a scale resting on
+  one assumption. A known scale is a start-frame sidecar or a person's 2-point click; otherwise two independent
+  estimates must agree within 35 %. A huge miss (e.g. 3×) stays a trustworthy VIOLATION even on an unconfirmed
+  scale; a pass never does.
+- **Probe card gating.** A probe of a known world that misses its law by > 15 % never becomes a Physics Card.
+  Use the Verified Reference Card instead; if the miss is training grade it is exported as a PAN-3 rejected
+  sample.
+- **Shared frame 0, no painted props.** Live Lunar Golf renders the grounded clip from text first. Its own
+  frame 0 then seeds the vanilla clip (same seed, word-for-word identical scene text, only the physics differs).
+  If the grounded clip does not verify, the vanilla clip is not rendered (credit saved).
+- **Credit cap.** `data/live_budget.json` (`{"remaining": N}`) is checked before every paid call; at 0 the
+  client refuses without touching the network.
+
 ## HTTP API
 
 | Method | Path | Body | Returns |
@@ -133,6 +156,11 @@ Mock data is always tagged SYNTHETIC.
 | GET / DELETE | `/api/tracking-defaults` | | picked ball colour for future runs / clear it |
 | POST | `/api/export-social` | `{"scenario_id","include_mystery"}` | `{"job_id"}` → `{"url":"/exports/…mp4","duration_s","width","height"}` (409 if one is running) |
 | GET | `/exports/<file>.mp4` | | exported X clips |
+| GET | `/api/live-audit` | | every live clip's audit, newest first (the Real FastPAN2 Audit tab) |
+| GET | `/api/export-rejected/{run_id}` | | PAN-3 rejected sample for a training-grade VIOLATION (409 if the label is not trustworthy) |
+| GET | `/api/reference-card/{scenario_id}/{key}` | | Verified Reference Card (textbook law, e.g. Moon g = 1.62) |
+
+`/api/run-compare` also takes `"reference_cards": ["A","B"]` to ground the shot on reference cards instead of probes.
 
 ## Verdicts
 

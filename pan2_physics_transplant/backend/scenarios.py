@@ -48,6 +48,15 @@ def _ice_calibration() -> CalibrationSpec:
 
 
 # ---------------------------------------------------------------------- scenarios
+# Shared, word-for-word scene text for both live Lunar Golf arms (natural ball, flagstick = scale reference).
+LIVE_GOLF_SCENE = (
+    "Static camera, zero camera movement. Real Apollo-era lunar surface footage, medium-wide shot. An astronaut in "
+    "a white spacesuit stands on the left third of the frame on gray lunar dust, holding a golf club over a "
+    "regulation white golf ball resting at the boots; a 2 m tall white flagstick with a small red flag stands "
+    "about 3 m to the right. Black sky, harsh sunlight, sharp shadows."
+)
+
+
 LUNAR_GOLF = Scenario(
     id="lunar_golf",
     title="Lunar Golf",
@@ -106,19 +115,19 @@ LUNAR_GOLF = Scenario(
         calibration=CalibrationSpec(method="flagstick", ref_m=2.0, px_per_meter_hint=100.0, view="side"),
         composer_kind="lunar_golf",
         constraints={"launch_time_s": 0.8, "max_range_m": LUNAR_GOLF_MAX_RANGE_M, "clip_s": 5.0},
-        # Live photo mode: both arms start from the same real Apollo 17 frame (NASA AS17-134-20382) with a club
-        # and a 25 cm orange ball painted in (scripts/make_start_frame.py --scene golf), same seed.
-        photo_starting_image="moon_golf_start.png",
-        photo_vanilla_prompt=("Static camera, zero camera movement. The golfer hits the orange ball toward the "
-                              "flag on the Moon."),
+        # Live (reactor) mode, built for TRAINING data: a natural white golf ball, nothing painted in. Both prompts
+        # share the same scene text word for word and differ only in the physics. The grounded clip is rendered
+        # first from text; its own frame 0 then seeds the vanilla clip (scripts/live_golf_pair.py), so both arms
+        # start from the same in-distribution frame with the same seed.
+        photo_vanilla_prompt=(LIVE_GOLF_SCENE + " The golfer hits the white golf ball toward the flag on the Moon."),
+        photo_calibration=CalibrationSpec(method="flagstick", ref_m=2.0, view="side"),
         photo_constraints={
-            # ~2.4 m of open ground between the ball and the right edge at the astronaut's depth (200 px/m);
-            # a 60° lob makes the slow lunar hang visible: rises ~1.1 s, lands ~3.1 s
+            # the flag stands ~3 m out; a 2.4 m, 60° lob lands short of it and shows the slow lunar hang:
+            # rises ~1.1 s, apex ~1.04 m at ~1.9 s, lands ~3.1 s
             "max_range_m": 2.4, "launch_angle_deg": 60.0, "launch_time_s": 0.8,
-            "camera_text": ("Real Apollo lunar surface footage continuing exactly from this photograph, locked-off "
-                            "tripod camera, zero camera movement, same lighting and film look."),
-            "actor_text": "The astronaut, holding the golf club,",
-            "ball_text": "25cm orange ball",
+            "camera_text": LIVE_GOLF_SCENE,
+            "actor_text": "The astronaut",
+            "ball_text": "white golf ball",
             "goal_text": "toward the flag",
         },
     ),

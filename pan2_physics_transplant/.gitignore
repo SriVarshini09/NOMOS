@@ -9,3 +9,6 @@ data/bundles/
 data/pairs/
 data/exports/
 data/tracking_defaults.json
+data/start_images/
+data/live_budget.json
+.claude/

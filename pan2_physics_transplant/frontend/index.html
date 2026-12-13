@@ -35,6 +35,7 @@
       <div class="tabs" role="tablist">
         <button class="tab active" data-tab="console" role="tab">Console</button>
         <button class="tab" data-tab="benchmark" role="tab">Benchmark</button>
+        <button class="tab" data-tab="audit" role="tab" title="Real FastPAN2 Physics Audit: live clips, measured by the same tracker"><span class="tab-long">Real FastPAN2 Audit</span><span class="tab-short">Live Audit</span></button>
       </div>
     </div>
   </header>
@@ -52,6 +53,9 @@
       <button class="composed" id="composedBadge" type="button" aria-expanded="false"></button>
       <div class="derivation-pop" id="derivationPop" hidden></div>
     </section>
+
+    <!-- probe card gating: rejected probes, PAN-3 export, Verified Reference Card -->
+    <section class="gate-strip" id="gateStrip" hidden></section>
 
     <!-- mystery banner -->
     <section class="mystery-banner" id="mysteryBanner" hidden></section>
@@ -142,6 +146,7 @@
         <span class="actions-sep"></span>
         <label class="seed">Seed <input type="number" id="seedInput" value="1000" min="0" step="1" class="mono"></label>
         <label class="reprobe" title="Re-measure the source Physics Cards instead of reusing frozen ones"><input type="checkbox" id="reprobeChk"> Re-probe cards</label>
+        <label class="reprobe refchk" id="refChkWrap" hidden><input type="checkbox" id="refChk"> Ground B on Verified Reference Card</label>
         <button class="btn btn-primary" id="runBtn">Run Live</button>
       </div>
     </section>
@@ -150,6 +155,9 @@
 
   <!-- ============================================================ benchmark -->
   <main id="benchView" class="bench" hidden></main>
+
+  <!-- ============================================================ real FastPAN2 audit -->
+  <main id="auditView" class="bench audit" hidden></main>
 </div>
 
 <div class="job-panel" id="jobPanel" hidden></div>

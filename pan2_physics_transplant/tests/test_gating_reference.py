@@ -108,21 +108,21 @@ def _photo(dirs, name, ppm=200.0):
     return img
 
 
-def test_live_photo_target_uses_frame0_scale_photo_prompt_and_constraints(dirs):
-    img = _photo(dirs, "moon_golf_start.png")
+def test_live_golf_target_is_natural_text_only_with_shared_scene(dirs):
     sc = get_scenario("lunar_golf")
     live, start = pipeline.effective_target(sc, "reactor")
-    assert start == str(img)
-    assert live.target.vanilla_prompt == ("Static camera, zero camera movement. The golfer hits the orange ball "
-                                          "toward the flag on the Moon.")
-    assert live.target.calibration.method == "fixed" and live.target.calibration.px_per_meter_hint == 200.0
-    assert live.target.constraints["max_range_m"] == 2.4 and live.target.constraints["launch_angle_deg"] == 60.0
+    assert start is None                                   # nothing painted in: PAN 2 draws its own frame 0
+    v = live.target.vanilla_prompt
+    assert "white golf ball" in v and "orange" not in v and v.endswith("toward the flag on the Moon.")
     composed = pipeline._composer().compose(live, pipeline.reference_card("lunar_golf", "A"),
                                             pipeline.reference_card("lunar_golf", "B"))
-    assert "continuing exactly from this photograph" in composed.prompt
+    shared = v[:v.index(" The golfer hits")]
+    assert composed.prompt.startswith(shared)              # both arms: identical scene text, word for word
     assert "rises slowly for" in composed.prompt and "hangs gently" in composed.prompt
+    assert "white golf ball" in composed.prompt and "orange" not in composed.prompt
+    assert live.target.calibration.method == "flagstick"
     mock, mock_start = pipeline.effective_target(sc, "mock")             # the mock keeps its synthetic scene
-    assert mock_start is None and mock.target.calibration.method == "flagstick"
+    assert mock.target.vanilla_prompt == sc.target.vanilla_prompt
 
 
 def test_photo_without_scale_sidecar_falls_back_to_ball_size(dirs):
@@ -157,3 +157,83 @@ def test_live_audit_and_rejected_export_endpoints(dirs):
     ref = c.get("/api/reference-card/lunar_golf/B").json()
     assert ref["params"] == {"g_mps2": 1.62}
     assert c.get("/api/reference-card/mystery_dome/B").status_code == 404
+
+
+# ----------------------------------------------------------------- live chain + credit cap
+class _LiveLikeMock(MockPAN2Client):
+    """The mock renderer, reporting itself as the live backend so run_compare takes the live (chained) path."""
+    name = "reactor"
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def generate(self, prompt, seconds=5, seed=1000, starting_image=None, label=""):
+        self.calls.append({"label": label, "seed": seed, "starting_image": starting_image, "prompt": prompt})
+        return super().generate(prompt, seconds, seed, starting_image=starting_image, label=label)
+
+
+def test_live_text_target_renders_grounded_first_then_vanilla_from_its_frame0(dirs, monkeypatch):
+    client = _LiveLikeMock()
+    monkeypatch.setattr(config, "get_client", lambda: client)
+    bundle = pipeline.run_compare("lunar_golf", seed=1000, reference_cards=("A", "B"))
+    assert [c["label"] for c in client.calls] == ["lunar_golf-transplanted", "lunar_golf-vanilla"]
+    first, second = client.calls
+    assert first["starting_image"] is None and first["seed"] == second["seed"] == 1000
+    assert second["starting_image"].endswith("frame0.png")
+    assert second["starting_image"].startswith(str(config.RUNS_DIR))
+    assert "white golf ball" in second["prompt"] and second["prompt"] != first["prompt"]
+    assert bundle.vanilla.starting_image_url
+
+
+def test_vanilla_is_not_rendered_when_the_grounded_clip_fails(dirs, monkeypatch):
+    client = _LiveLikeMock()
+    monkeypatch.setattr(config, "get_client", lambda: client)
+    real_audit = pipeline._audit
+
+    def failing(video, composed, target, cal, label, errors):
+        a = real_audit(video, composed, target, cal, label, errors)
+        a.status, a.violation_reason = "VIOLATION", "Measured g = 9.6 vs expected 1.62"
+        return a
+    monkeypatch.setattr(pipeline, "_audit", failing)
+    bundle = pipeline.run_compare("lunar_golf", seed=1000, reference_cards=("A", "B"))
+    assert [c["label"] for c in client.calls] == ["lunar_golf-transplanted"]     # one credit, not two
+    assert bundle.vanilla is None and "credit saved" in bundle.pair_note
+
+
+def test_live_budget_ledger_caps_paid_calls(dirs, monkeypatch):
+    from backend import pan2_client
+    monkeypatch.setattr(config, "DATA_DIR", dirs)
+    assert pan2_client.live_budget() is None
+    pan2_client.spend_live_budget("no ledger = no cap")
+    pan2_client.live_budget_path().write_text(json.dumps({"remaining": 2}), encoding="utf-8")
+    pan2_client.spend_live_budget("one")
+    pan2_client.spend_live_budget("two")
+    assert pan2_client.live_budget() == 0
+    with pytest.raises(pan2_client.PAN2Error, match="used up"):
+        pan2_client.spend_live_budget("three")
+    log = json.loads(pan2_client.live_budget_path().read_text(encoding="utf-8"))["log"]
+    assert [e["label"] for e in log] == ["one", "two"]
+
+
+def test_reactor_client_refuses_before_any_network_call_when_budget_is_spent(dirs, monkeypatch):
+    from backend import pan2_client
+    monkeypatch.setattr(config, "DATA_DIR", dirs)
+    pan2_client.live_budget_path().write_text(json.dumps({"remaining": 0}), encoding="utf-8")
+    c = pan2_client.ReactorPAN2Client(api_key="test-not-a-real-key")
+    monkeypatch.setattr(c, "_send", lambda *a, **k: (_ for _ in ()).throw(AssertionError("network used")))
+    with pytest.raises(pan2_client.PAN2Error, match="used up"):
+        c.generate("anything", label="x")
+
+
+def test_injected_transport_never_draws_on_the_real_ledger(dirs, monkeypatch):
+    """Regression: the reactor-client tests (fake transport) used to spend the real 2-generation ledger."""
+    import httpx
+    from backend import pan2_client
+    monkeypatch.setattr(config, "DATA_DIR", dirs)
+    pan2_client.live_budget_path().write_text(json.dumps({"remaining": 0}), encoding="utf-8")
+    c = pan2_client.ReactorPAN2Client(api_key="test-not-a-real-key",
+                                      transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    with pytest.raises(pan2_client.PAN2Error) as e:
+        c.generate("anything", label="x")
+    assert "budget" not in str(e.value)                  # it reached the (fake) network: not metered

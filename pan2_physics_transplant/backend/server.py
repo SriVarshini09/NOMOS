@@ -186,6 +186,9 @@ def export_rejected(run_id: str):
         audit = pipeline._run_audit(run_id)
         if audit is None or audit.status != "VIOLATION":
             raise HTTPException(404, "no rejected sample: the clip is not a VIOLATION")
+        if audit.training_grade is False:
+            raise HTTPException(409, "not exported: the measurement is not training grade — "
+                                     + "; ".join(audit.quality_issues[:2]))
         pipeline._write_json(path, pipeline.build_rejected_sample(audit))
     return FileResponse(path, media_type="application/json", filename=f"pan3_rejected_{run_id}.json")
 

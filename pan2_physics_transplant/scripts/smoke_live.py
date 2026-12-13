@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n[6] tracker.py on the clip (Moon Gravity Card, expected g = 1.62 m/s²)")
     track = tracker.track_ball(video.video_path)
-    card, audit = tracker.extract_card(video, src, card_id="smoke-card", scenario_id="lunar_golf")
+    card, audit = tracker.extract_card(video, src, card_id="smoke-card", scenario_id="lunar_golf", track_mode="auto")
     print(f"  ball detected in {audit.detection_ratio:.0%} of frames · camera motion "
           f"{track.camera_motion_px():.2f} px/frame (limit {tracker.CAMERA_MOTION_MAX_PX})")
     print(f"  calibration: {audit.calibration_method or '—'} · px/m {audit.px_per_meter or '—'} · fit R² {audit.fit_r2}")

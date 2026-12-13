@@ -68,6 +68,15 @@ class Track:
     points: list[Optional[tuple[float, float, float]]] = field(default_factory=list)
     # per-frame median background shift (px, full resolution) from sparse optical flow; [0] = 0
     camera_shift: list[float] = field(default_factory=list)
+    method: str = "color"          # "color" (ball colour band) or "motion" (background subtraction)
+    competitors: int = 0           # other ball-like objects moving at the same time (a second ball, a glitch)
+    first_seen: Optional[int] = None
+
+    def first_detection(self) -> Optional[int]:
+        for i, p in enumerate(self.points):
+            if p is not None:
+                return i
+        return None
 
     def camera_motion_px(self) -> float:
         """Median frame-to-frame background shift over the clip (0 for a locked tripod camera)."""
@@ -241,8 +250,41 @@ def _drop_static_blobs(cands: list[list]) -> list[list]:
     return [[c for c, st in zip(fr, fl) if not st] for fr, fl in zip(cands, flags)]
 
 
-def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_radius_px: float = 4.0) -> Track:
-    """Per-frame neon-ball detection. points[i] = (x_px, y_px, radius_px) or None."""
+def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_radius_px: float = 4.0,
+               mode: str = "auto") -> Track:
+    """Ball track. points[i] = (x_px, y_px, radius_px) or None.
+
+    mode "color": the ball colour band (fast, exact for a distinctive ball).
+    mode "motion": background subtraction on the locked-off camera — works for a natural ball (white golf ball on
+    gray dust or grass) that no colour band can separate from the scene.
+    mode "auto": colour when it yields a clean track, otherwise motion (whichever tracks more of the clip).
+    """
+    track = _color_track(video_path, hsv_lo, hsv_hi, min_radius_px)
+    if mode == "color":
+        return track
+    motion = _motion_track(video_path, min_radius_px=MOTION_MIN_RADIUS_PX, camera_shift=track.camera_shift)
+    if mode == "motion":
+        return motion
+    # auto: the ball is the object that TRAVELS. A colour track can be clean and still be the wrong object (a
+    # swaying gold visor when the ball is a white golf ball), so it must cover most of the motion track's path.
+    clean = track.n_frames and len(track.detected_indices()) >= MIN_DETECTIONS and \
+        track.detection_ratio() >= MIN_DETECTION_RATIO
+    if len(motion.detected_indices()) < MIN_DETECTIONS:
+        return track
+    if clean and _travel(track) >= 0.6 * _travel(motion):
+        return track
+    return motion
+
+
+def _travel(track: Track) -> float:
+    pts = [p for p in track.points if p is not None]
+    if len(pts) < 2:
+        return 0.0
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _color_track(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_radius_px: float = 4.0) -> Track:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return Track(fps=24.0, n_frames=0, width=0, height=0, points=[])
@@ -274,7 +316,196 @@ def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_ra
         points.append(p)
         if hit is not None:
             prev, prev_area = p, hit[3]
-    return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points, camera_shift=shifts)
+    tr = Track(fps=fps, n_frames=len(points), width=w, height=h, points=points, camera_shift=shifts)
+    tr.competitors = _count_competitors(_tracklets([[(*c, 1) for c in fr] for fr in cands]), points)
+    tr.first_seen = tr.first_detection()
+    return tr
+
+
+# ------------------------------------------------------- motion tracking (natural balls)
+MOTION_MIN_RADIUS_PX = 2.5    # a golf ball 25 px/m away is ~5 px across
+_BG_STEP = 3                  # background = per-pixel median of every 3rd frame
+
+
+def _median_background(video_path: str) -> Optional[np.ndarray]:
+    cap = cv2.VideoCapture(str(video_path))
+    frames, i = [], 0
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        if i % _BG_STEP == 0:
+            frames.append(f)
+        i += 1
+    cap.release()
+    if not frames:
+        return None
+    stack = np.stack(frames)                              # (n, h, w, 3) uint8
+    bg = np.empty(stack.shape[1:], np.uint8)
+    for r0 in range(0, stack.shape[1], 64):               # row chunks keep the float median small
+        bg[r0:r0 + 64] = np.median(stack[:, r0:r0 + 64], axis=0).astype(np.uint8)
+    return bg
+
+
+def _motion_candidates(frame: np.ndarray, bg: np.ndarray, min_r: float, kernel) -> list[tuple]:
+    """Round blobs that differ from the static background: (x, y, r, area, polarity +1 brighter / -1 darker)."""
+    diff = frame.astype(np.int16) - bg.astype(np.int16)
+    signed = diff.sum(axis=2)
+    mag = np.abs(diff).max(axis=2).astype(np.uint8)
+    sigma = float(np.median(mag[::4, ::4])) * 1.4826
+    thr = max(22.0, 5.0 * sigma)
+    out = []
+    h, w = mag.shape
+    for pol in (1, -1):
+        mask = ((mag > thr) & ((signed > 0) if pol > 0 else (signed < 0))).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+            area = cv2.contourArea(c)
+            if area < math.pi * min_r * min_r * 0.5 or area > 0.01 * w * h:
+                continue
+            per = cv2.arcLength(c, True)
+            (_, _), rad = cv2.minEnclosingCircle(c)
+            if per <= 0 or rad <= 0:
+                continue
+            if 4.0 * math.pi * area / (per * per) < 0.5 or area / (math.pi * rad * rad) < 0.4:
+                continue
+            m = cv2.moments(c)
+            if m["m00"] <= 0:
+                continue
+            out.append((m["m10"] / m["m00"], m["m01"] / m["m00"], math.sqrt(area / math.pi), area, pol))
+    return out
+
+
+def _tracklets(cands: list[list[tuple]], max_gap: int = 3) -> list[dict]:
+    """Link per-frame candidates (x, y, r, area, polarity) into tracklets with constant-velocity prediction."""
+    tracks: list[dict] = []
+    for i, fr in enumerate(cands):
+        active = [t for t in tracks if i - t["last"] <= max_gap]
+        pairs = []
+        for ci, c in enumerate(fr):
+            for ti, t in enumerate(active):
+                if t["pol"] != c[4]:
+                    continue
+                lx, ly, lr, la = t["pts"][t["last"]]
+                gap = i - t["last"]
+                vx, vy = t["v"]
+                px, py = lx + vx * gap, ly + vy * gap
+                # an established tracklet predicts well; a new one has no velocity yet, so allow a fast first step
+                gate = (max(24.0, 4.0 * lr) if len(t["pts"]) > 1 else max(110.0, 15.0 * lr)) * gap
+                d = math.hypot(c[0] - px, c[1] - py)
+                if d <= gate and SIZE_RATIO_MIN * la <= c[3] <= SIZE_RATIO_MAX * la:
+                    pairs.append((d, ci, ti))
+        used_c, used_t = set(), set()
+        for d, ci, ti in sorted(pairs):
+            if ci in used_c or ti in used_t:
+                continue
+            used_c.add(ci)
+            used_t.add(ti)
+            t, c = active[ti], fr[ci]
+            lx, ly = t["pts"][t["last"]][:2]
+            gap = i - t["last"]
+            t["v"] = ((c[0] - lx) / gap, (c[1] - ly) / gap)
+            t["pts"][i] = c[:4]
+            t["last"] = i
+        for ci, c in enumerate(fr):
+            if ci not in used_c:
+                tracks.append({"pts": {i: c[:4]}, "last": i, "v": (0.0, 0.0), "pol": c[4]})
+    for t in tracks:
+        xs = [p[0] for p in t["pts"].values()]
+        ys = [p[1] for p in t["pts"].values()]
+        t["span"] = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        t["n"] = len(t["pts"])
+        t["area"] = float(np.median([p[3] for p in t["pts"].values()]))
+    return tracks
+
+
+def _count_competitors(tracks: list[dict], chosen_points: list) -> int:
+    """Other tracklets that move like a ball while the chosen one does (e.g. PAN 2 conjured a second ball)."""
+    chosen = {i: p for i, p in enumerate(chosen_points) if p is not None}
+    if len(chosen) < MIN_DETECTIONS:
+        return 0
+    cx = [p[0] for p in chosen.values()]
+    cy = [p[1] for p in chosen.values()]
+    span = math.hypot(max(cx) - min(cx), max(cy) - min(cy))
+    r = float(np.median([p[2] for p in chosen.values()]))
+    n = 0
+    for t in tracks:
+        if t["n"] < MIN_DETECTIONS or t["span"] < max(0.4 * span, 6.0 * r):
+            continue
+        if not (SIZE_RATIO_MIN * math.pi * r * r <= t["area"] <= SIZE_RATIO_MAX * math.pi * r * r):
+            continue          # a waving flag or a boot is not a second ball
+        same = [i for i in t["pts"] if i in chosen and math.hypot(t["pts"][i][0] - chosen[i][0],
+                                                                  t["pts"][i][1] - chosen[i][1]) < 3.0 * r]
+        if len(same) >= 0.5 * t["n"]:
+            continue          # that IS the chosen ball
+        overlap = [i for i in t["pts"] if i in chosen]
+        if len(overlap) >= 0.3 * min(t["n"], len(chosen)):
+            n += 1
+    return n
+
+
+def _chain(best: dict, others: list[dict], max_gap: int = 4) -> dict:
+    """Join the tracklets just before / after the ball's main tracklet: the ball resting before the strike, and
+    its hops and roll after landing (sudden velocity changes break constant-velocity linking)."""
+    pts = dict(best["pts"])
+    r = math.sqrt(best["area"] / math.pi)
+    pool = [t for t in others if t["pol"] == best["pol"]
+            and SIZE_RATIO_MIN * best["area"] <= t["area"] <= SIZE_RATIO_MAX * best["area"]]
+    changed = True
+    while changed:
+        changed = False
+        i0, i1 = min(pts), max(pts)
+        for t in pool:
+            if any(i in pts for i in t["pts"]):
+                continue
+            j0, j1 = min(t["pts"]), max(t["pts"])
+            if 0 < i0 - j1 <= max_gap:
+                a, b, gap = t["pts"][j1], pts[i0], i0 - j1
+            elif 0 < j0 - i1 <= max_gap:
+                a, b, gap = pts[i1], t["pts"][j0], j0 - i1
+            else:
+                continue
+            if math.hypot(a[0] - b[0], a[1] - b[1]) <= max(60.0, 8.0 * r) * gap:
+                pts.update(t["pts"])
+                changed = True
+                break
+    return pts
+
+
+def _motion_track(video_path: str, min_radius_px: float = MOTION_MIN_RADIUS_PX,
+                  camera_shift: Optional[list] = None) -> Track:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return Track(fps=24.0, n_frames=0, width=0, height=0, points=[], method="motion")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
+    cap.release()
+    bg = _median_background(video_path)
+    if bg is None:
+        return Track(fps=fps, n_frames=0, width=0, height=0, points=[], method="motion")
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    cands = []
+    cap = cv2.VideoCapture(str(video_path))
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        cands.append(_motion_candidates(f, bg, min_radius_px, kernel))
+    cap.release()
+    h, w = bg.shape[:2]
+    tracks = [t for t in _tracklets(cands) if t["n"] >= 3]
+    points: list = [None] * len(cands)
+    if tracks:
+        # the ball is the object that travels: longest path, ties broken by how often it is seen
+        best = max(tracks, key=lambda t: (t["span"] * math.sqrt(t["n"])))
+        pts = _chain(best, [t for t in _tracklets(cands) if t is not best])
+        for i, p in pts.items():
+            points[i] = (float(p[0]), float(p[1]), float(p[2]))
+    shifts = list(camera_shift) if camera_shift and len(camera_shift) == len(cands) else [0.0] * len(cands)
+    tr = Track(fps=fps, n_frames=len(cands), width=w, height=h, points=points, camera_shift=shifts, method="motion")
+    tr.competitors = _count_competitors(tracks, points)
+    tr.first_seen = tr.first_detection()
+    return tr
 
 
 # ------------------------------------------------------- camera motion
@@ -1089,6 +1320,91 @@ def _audit(video: VideoResult, track: Track, m: Optional[_Measurement], expected
                         first_violation_s=fv_s, violation_reason=reason)
 
 
+# ------------------------------------------------------- training-grade quality gate
+TRAIN_MIN_R2 = 0.98
+TRAIN_MIN_DETECTION = 0.80
+TRAIN_MAX_CAMERA_PX = 0.5
+TRAIN_POP_IN_FRAMES = 6            # the ball must be in shot from the first quarter second...
+TRAIN_EDGE_MARGIN_PX = 24          # ...unless it enters across the frame edge
+TRAIN_MAX_DEPTH_RATIO = 1.4        # ball radius p90/p10: larger = it flies toward / away from the camera
+TRAIN_SCALE_AGREE = 1.35           # independent scale estimates must agree within 35%
+
+
+KNOWN_SCALE_MARKERS = ("frame 0", "manual")   # scale given with the start photo, or clicked by a person
+
+
+def _scale_confirmed(m: "_Measurement", track: Track, cal: CalibrationSpec) -> bool:
+    """True when the px/m scale is known (start-photo sidecar, a person's 2-point click) or two independent
+    estimates agree. A scale resting on one assumption (e.g. 'PAN 2 drew the ball 25 cm wide') is not."""
+    if any(k in (m.method or "") for k in KNOWN_SCALE_MARKERS):
+        return True
+    rad = track.median_radius()
+    if cal.ball_diameter_m and rad >= BALL_SIZE_MIN_R_PX and not m.method.startswith("ball size"):
+        bs = 2.0 * rad / cal.ball_diameter_m
+        return max(bs, m.ppm) / min(bs, m.ppm) <= TRAIN_SCALE_AGREE
+    return False
+
+
+def quality_issues(track: Track, m: Optional["_Measurement"], cal: CalibrationSpec,
+                   i0: int = 0, i1: Optional[int] = None, audit: Optional[RolloutAudit] = None) -> list[str]:
+    """Reasons this clip's measurement is NOT trustworthy enough to become a training label ([] = training grade).
+
+    A wrong label is worse than no sample: a pair whose 'violation' is really a tracking artefact teaches the
+    model the opposite of the truth. So every check here is conservative.
+    """
+    out: list[str] = []
+    fps = track.fps or 24.0
+    if track.competitors:
+        out.append(f"{track.competitors} other moving ball(s) in the clip — the measurement could belong to either")
+    fs = track.first_seen
+    if fs is not None and fs > TRAIN_POP_IN_FRAMES:
+        x, y, r = track.points[fs]
+        edge = min(x, y, track.width - x, track.height - y)
+        if edge > TRAIN_EDGE_MARGIN_PX + 2 * r:
+            out.append(f"ball appears from nowhere at t={fs / fps:.2f} s (not in shot at the start)")
+    det = [(i, track.points[i]) for i in track.detected_indices(i0, i1)]
+    steps = [(math.hypot(b[0] - a[0], b[1] - a[1]) / (j - i), j) for (i, a), (j, b) in zip(det, det[1:]) if j - i <= 3]
+    if steps:
+        med = float(np.median([d for d, _ in steps]))
+        r = track.median_radius()
+        jumps = [j for d, j in steps if d > max(90.0, 6.0 * r) and d > 4.0 * max(med, 1.0)]
+        if jumps:
+            out.append(f"ball teleports at t={jumps[0] / fps:.2f} s (a jump no thrown ball makes)")
+    radii = [p[2] for _, p in det]
+    if radii and float(np.median(radii)) >= 6.0:
+        lo, hi = np.percentile(radii, [10, 90])
+        if lo > 0 and hi / lo > TRAIN_MAX_DEPTH_RATIO:
+            out.append(f"ball size changes {hi / lo:.2f}× — it moves toward/away from the camera, "
+                       f"so a side-view fit is biased")
+    if track.camera_motion_px() > TRAIN_MAX_CAMERA_PX:
+        out.append(f"camera drifts {track.camera_motion_px():.2f} px/frame")
+    if track.n_frames and track.detection_ratio(i0, i1) < TRAIN_MIN_DETECTION:
+        out.append(f"ball tracked in only {track.detection_ratio(i0, i1):.0%} of frames")
+    if m is not None and m.ppm:
+        r2 = max(m.r2.values()) if m.r2 else 0.0
+        if m.r2 and r2 < TRAIN_MIN_R2:
+            out.append(f"fit R² {r2:.3f} < {TRAIN_MIN_R2} (trajectory is not a clean arc)")
+        rad = track.median_radius()
+        if cal.ball_diameter_m and rad >= BALL_SIZE_MIN_R_PX and not m.method.startswith("ball size"):
+            bs = 2.0 * rad / cal.ball_diameter_m
+            if max(bs, m.ppm) / min(bs, m.ppm) > TRAIN_SCALE_AGREE:
+                out.append(f"scale disagrees: {m.method} gives {m.ppm:.0f} px/m, the ball's size gives {bs:.0f} px/m")
+        elif audit is not None and audit.backend == "reactor" and not _scale_confirmed(m, track, cal):
+            # (the mock renderer draws its flagstick / ball at exact sizes by construction: its scale is known)
+            # An unconfirmed scale can still carry a VIOLATION label if the miss is too big for any plausible
+            # scale error (±35%) to explain; a VERIFIED label always needs a confirmed scale.
+            pp = audit.primary_param
+            meas, exp = audit.measured_params.get(pp), audit.expected_params.get(pp)
+            robust = False
+            if audit.status == "VIOLATION" and meas and exp and meas > 0 and exp > 0:
+                band = math.log(TRAIN_SCALE_AGREE) + math.log(1.0 + VERIFY_TOLERANCE_PCT / 100.0)
+                robust = abs(math.log(meas / exp)) > band
+            if not robust:
+                out.append(f"scale rests on one assumption ({m.method}) with no second check — "
+                           f"{'the miss is within what a scale error could cause' if audit.status == 'VIOLATION' else 'cannot certify a pass'}")
+    return out
+
+
 def _keys_for(law_type: str, view: str, primary: str) -> list[str]:
     keys = list(_CARD_KEYS.get((law_type, view), []))
     if primary not in keys:
@@ -1096,26 +1412,46 @@ def _keys_for(law_type: str, view: str, primary: str) -> list[str]:
     return keys
 
 
+def _graded(audit: RolloutAudit, track: Track, m, cal: CalibrationSpec, i0: int, i1) -> RolloutAudit:
+    audit.track_method = track.method
+    if audit.status == "INCONCLUSIVE":
+        audit.training_grade = False
+        audit.quality_issues = [audit.violation_reason or "measurement inconclusive"] + \
+            quality_issues(track, None, cal, i0, i1)[:2]
+    else:
+        audit.quality_issues = quality_issues(track, m, cal, i0, i1, audit)
+        audit.training_grade = not audit.quality_issues
+    return audit
+
+
+def _track_mode(mode: str, hsv_lo) -> str:
+    return "color" if hsv_lo is not None else mode
+
+
 def audit_rollout(video: VideoResult, expected_params: dict[str, float], law_type: str, primary_param: str,
                   calibration: CalibrationSpec, label: str = "", analysis_window_s: Optional[tuple[float, float]] = None,
-                  tolerance_pct: float = VERIFY_TOLERANCE_PCT, hsv_lo=None, hsv_hi=None) -> RolloutAudit:
+                  tolerance_pct: float = VERIFY_TOLERANCE_PCT, hsv_lo=None, hsv_hi=None,
+                  track_mode: str = "color") -> RolloutAudit:
     """Track -> calibrate -> fit -> compare measured[primary] vs expected.
 
     hsv_lo/hsv_hi override the default neon-orange range (set by the UI's click-the-ball picker).
     """
-    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI)
+    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI,
+                       mode=_track_mode(track_mode, hsv_lo))
     i0, i1 = _window_indices(track, analysis_window_s)
     tw = _windowed(track, i0, i1) if analysis_window_s else track
     m = _measure(video.video_path, tw, calibration, law_type) if track.n_frames else None
-    return _audit(video, track, m, expected_params or {}, law_type, primary_param, calibration, label,
-                  analysis_window_s, tolerance_pct, _keys_for(law_type, calibration.view, primary_param))
+    audit = _audit(video, track, m, expected_params or {}, law_type, primary_param, calibration, label,
+                   analysis_window_s, tolerance_pct, _keys_for(law_type, calibration.view, primary_param))
+    return _graded(audit, track, m, calibration, i0, i1)
 
 
 def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_id: str,
-                 hsv_lo=None, hsv_hi=None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
+                 hsv_lo=None, hsv_hi=None, track_mode: str = "color") -> tuple[Optional[PhysicsCard], RolloutAudit]:
     """Measure a source clip's law. Returns (card or None if INCONCLUSIVE, probe audit)."""
     cal = source.calibration
-    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI)
+    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI,
+                       mode=_track_mode(track_mode, hsv_lo))
     window = source.analysis_window_s
     i0, i1 = _window_indices(track, window)
     tw = _windowed(track, i0, i1) if window else track
@@ -1123,6 +1459,7 @@ def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_
     keys = _keys_for(source.law_type, cal.view, source.primary_param)
     audit = _audit(video, track, m, dict(source.reference_params), source.law_type, source.primary_param, cal,
                    source.label or video.label, window, VERIFY_TOLERANCE_PCT, keys)
+    audit = _graded(audit, track, m, cal, i0, i1)
     if audit.status == "INCONCLUSIVE" or m is None:
         return None, audit
     params = {k: round(m.params[k], 4) for k in keys if k in m.params}

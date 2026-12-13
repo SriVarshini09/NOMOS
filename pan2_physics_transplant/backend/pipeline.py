@@ -119,6 +119,15 @@ def _hsv_kwargs() -> dict:
     return {"hsv_lo": lo, "hsv_hi": hi} if lo and hi else {}
 
 
+def _track_kwargs(backend: Optional[str]) -> dict:
+    """Live PAN 2 clips may show a natural ball (white golf ball) no colour band isolates: let the tracker fall
+    back to motion. Mock clips always render the neon ball, so they keep the exact colour tracker."""
+    kw = _hsv_kwargs()
+    if backend == "reactor" and "hsv_lo" not in kw:
+        kw["track_mode"] = "auto"
+    return kw
+
+
 def _write_audit(video: VideoResult, audit: RolloutAudit) -> None:
     _write_json(Path(video.run_dir) / "audit.json", audit)
 
@@ -183,9 +192,13 @@ def effective_target(scenario: Scenario, backend: Optional[str]) -> tuple[Scenar
     """
     t = scenario.target
     image = _resolve_image(t.photo_starting_image) if backend == "reactor" else None
-    if image is None:
+    live_text = backend == "reactor" and image is None and t.photo_vanilla_prompt and not t.photo_starting_image
+    if image is None and not live_text:
         return scenario, resolve_starting_image(scenario)
-    cal = _photo_calibration(photo_meta(image), t.photo_calibration or t.calibration, t.calibration.view)
+    if image is None:                         # live, text-only (natural scene, no painted start frame)
+        cal = t.photo_calibration or t.calibration
+    else:
+        cal = _photo_calibration(photo_meta(image), t.photo_calibration or t.calibration, t.calibration.view)
     new_t = t.model_copy(update={
         "vanilla_prompt": t.photo_vanilla_prompt or t.vanilla_prompt,
         "calibration": cal,
@@ -374,9 +387,16 @@ def list_live_audits() -> list[dict]:
         if audit is None or audit.backend != "reactor":
             continue
         req = _read_json(path.parent / "request.json") or {}
-        out.append({"audit": audit.model_dump(mode="json"), "run_id": audit.run_id,
-                    "label": req.get("label") or audit.label, "created_at": audit.created_at,
-                    "rejected_sample_url": f"/api/export-rejected/{audit.run_id}" if audit.status == "VIOLATION" else None})
+        label = req.get("label") or audit.label
+        scenario_id, _, role = label.partition("-")
+        exportable = audit.status == "VIOLATION" and audit.training_grade is not False
+        out.append({"audit": audit.model_dump(mode="json"), "run_id": audit.run_id, "label": label,
+                    "scenario_id": scenario_id if role else None,
+                    "role": role or label,                       # probeA / probeB / vanilla / transplanted / ...
+                    "created_at": req.get("created_at") or audit.created_at,
+                    "starting_frame_composited": bool(req.get("starting_image")) and
+                    "frame0" not in str(req.get("starting_image")),
+                    "rejected_sample_url": f"/api/export-rejected/{audit.run_id}" if exportable else None})
     out.sort(key=lambda d: d["run_id"], reverse=True)
     return out
 
@@ -400,13 +420,14 @@ def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
     _emit(progress, s_extract, "running", "tracking ball + fitting law")
     card, audit = _tracker().extract_card(
         video, source, card_id=config.new_id(f"card-{scenario_id}-{key}"), scenario_id=scenario_id,
-        **_hsv_kwargs())
+        **_track_kwargs(video.backend))
     audit.starting_image_url = keep_start_frame(video, start_image)
     audit.card_gate = gate_probe(source, audit)
     if audit.card_gate and audit.card_gate.startswith("rejected"):
-        audit.rejected_sample_url = write_rejected_sample(audit, scenario_id=scenario_id, source_key=key,
-                                                          starting_image=start_image)
         card = None
+        if audit.training_grade is not False:
+            audit.rejected_sample_url = write_rejected_sample(audit, scenario_id=scenario_id, source_key=key,
+                                                              starting_image=start_image)
     _write_audit(video, audit)
     if card is None and audit.card_gate and audit.card_gate.startswith("rejected"):
         _emit(progress, s_extract, "error", f"probe card {audit.card_gate} — use the Verified Reference Card "
@@ -473,6 +494,52 @@ def _render_pair(client, scenario_id: str, vanilla_prompt: str, grounded_prompt:
     return out[0], out[1], errors
 
 
+def save_first_frame(video: VideoResult) -> Optional[str]:
+    """Frame 0 of a clip as PNG in its run dir (frame0.png): the shared start frame for the other arm."""
+    import cv2
+    cap = cv2.VideoCapture(str(video.video_path))
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        return None
+    out = Path(video.run_dir) / "frame0.png"
+    cv2.imwrite(str(out), frame)
+    return str(out)
+
+
+def _render_chain(client, scenario_id: str, composed: ComposedScript, target, seed: int, errors: list[str],
+                  progress: Progress) -> tuple[Optional[VideoResult], Optional[VideoResult],
+                                               Optional[RolloutAudit], Optional[RolloutAudit], Optional[str]]:
+    """Live text-only target: grounded clip first (from text); its own frame 0 then seeds the vanilla clip, so
+    both arms start from the same in-distribution frame with the same seed. If the grounded clip does not
+    verify, the vanilla clip is NOT rendered: no pair could come of it, so the credit is saved."""
+    _emit(progress, STEP_RENDER, "running", f"grounded clip first (text only), seed {seed}")
+    try:
+        t_video = client.generate(composed.prompt, 5, seed, label=f"{scenario_id}-transplanted")
+    except Exception as exc:
+        errors.append(f"transplanted: {exc}")
+        _emit(progress, STEP_RENDER, "error", str(exc))
+        return None, None, None, None, None
+    t_audit = _audit(t_video, composed, target, target.calibration, "Physics Transplant", errors)
+    frame0 = save_first_frame(t_video)
+    if t_audit is None or t_audit.status != "VERIFIED" or frame0 is None:
+        why = f"{t_audit.status}: {t_audit.violation_reason}" if t_audit else "audit failed"
+        errors.append(f"Grounded clip did not verify ({why}) — vanilla clip not rendered (credit saved)")
+        _emit(progress, STEP_RENDER, "error", "grounded clip did not verify — vanilla skipped")
+        return None, t_video, None, t_audit, frame0
+    _emit(progress, STEP_RENDER, "running", f"vanilla clip from the grounded clip's frame 0, seed {seed}")
+    try:
+        v_video = client.generate(target.vanilla_prompt, 5, seed, starting_image=frame0,
+                                  label=f"{scenario_id}-vanilla")
+    except Exception as exc:
+        errors.append(f"vanilla: {exc}")
+        _emit(progress, STEP_RENDER, "error", str(exc))
+        return None, t_video, None, t_audit, frame0
+    v_audit = _audit(v_video, composed, target, target.calibration, "Vanilla PAN 2", errors)
+    _emit(progress, STEP_RENDER, "done", f"{v_video.run_id} | {t_video.run_id} (shared frame 0)")
+    return v_video, t_video, v_audit, t_audit, frame0
+
+
 def _audit(video: Optional[VideoResult], composed: ComposedScript, target, calibration: CalibrationSpec,
            label: str, errors: list[str]) -> Optional[RolloutAudit]:
     if video is None:
@@ -480,7 +547,7 @@ def _audit(video: Optional[VideoResult], composed: ComposedScript, target, calib
     try:
         audit = _tracker().audit_rollout(
             video, composed.expected_params, target.law_type, target.primary_param, calibration,
-            label=label, analysis_window_s=target.analysis_window_s, **_hsv_kwargs())
+            label=label, analysis_window_s=target.analysis_window_s, **_track_kwargs(video.backend))
     except Exception as exc:
         log.error("audit %s failed: %s\n%s", label, exc, traceback.format_exc(limit=3))
         errors.append(f"{label} audit failed: {exc}")
@@ -506,6 +573,11 @@ def pair_verdict(vanilla: Optional[RolloutAudit], transplanted: Optional[Rollout
         return False, f"{' and '.join(missing)} clip missing — not exported"
     v, t = vanilla.status, transplanted.status
     if v == "VIOLATION" and t == "VERIFIED":
+        bad = [(n, a) for n, a in (("Vanilla", vanilla), ("Transplanted", transplanted)) if a.training_grade is False]
+        if bad:
+            n, a = bad[0]
+            return False, (f"{n} clip is not training grade ({'; '.join(a.quality_issues[:2])}) — a label we "
+                           f"cannot trust is not exported")
         return True, "Vanilla VIOLATION vs transplanted VERIFIED — preference pair exported"
     if v == "VERIFIED" and t == "VERIFIED":
         return False, "Both clips VERIFIED — nothing to correct"
@@ -623,6 +695,11 @@ def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
         cards[key] = card
         if audit is None:
             audit = load_probe_audit(card)
+            if audit is not None and audit.card_gate is None:
+                # cached before gating existed: gate it now, a known-world probe that missed its law is no card
+                audit.card_gate = gate_probe(_source(scenario, key), audit)
+                if audit.card_gate and audit.card_gate.startswith("rejected"):
+                    cards[key] = card = None
         setattr(bundle, f"card_{key.lower()}", card)
         setattr(bundle, f"probe_{key.lower()}", audit)
 
@@ -656,25 +733,40 @@ def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
 
     # 3) render vanilla + transplanted (same seed, same starting image)
     target = scenario.target
-    _emit(progress, STEP_RENDER, "running", f"2 rollouts in parallel, seed {seed}"
-          + (f", both from {Path(start).name}" if start else ""))
-    v_video, t_video, gen_err = _render_pair(client, scenario_id, target.vanilla_prompt, composed.prompt,
-                                             seed, start, ("vanilla", "transplanted"))
-    errors += gen_err
-    _emit(progress, STEP_RENDER, "error" if gen_err else "done",
-          "; ".join(gen_err) or f"{v_video.run_id} | {t_video.run_id}")
+    chain = backend == "reactor" and start is None and bool(target.photo_vanilla_prompt) \
+        and target.vanilla_prompt == target.photo_vanilla_prompt
+    if chain:
+        v_video, t_video, bundle.vanilla, bundle.transplanted, frame0 = _render_chain(
+            client, scenario_id, composed, target, seed, errors, progress)
+        if frame0:
+            start = frame0
+            if v_video is not None and bundle.vanilla is not None:
+                bundle.vanilla.starting_image_url = keep_start_frame(v_video, frame0)
+                _write_audit(v_video, bundle.vanilla)
+        _emit(progress, STEP_VERIFY, "done",
+              f"vanilla {_verify_detail(bundle.vanilla)} | transplanted {_verify_detail(bundle.transplanted)}")
+    else:
+        _emit(progress, STEP_RENDER, "running", f"2 rollouts in parallel, seed {seed}"
+              + (f", both from {Path(start).name}" if start else ""))
+        v_video, t_video, gen_err = _render_pair(client, scenario_id, target.vanilla_prompt, composed.prompt,
+                                                 seed, start, ("vanilla", "transplanted"))
+        errors += gen_err
+        _emit(progress, STEP_RENDER, "error" if gen_err else "done",
+              "; ".join(gen_err) or f"{v_video.run_id} | {t_video.run_id}")
 
     # 4) verify
-    _emit(progress, STEP_VERIFY, "running", "tracking + fitting both clips")
-    bundle.vanilla = _audit(v_video, composed, target, target.calibration, "Vanilla PAN 2", errors)
-    bundle.transplanted = _audit(t_video, composed, target, target.calibration, "Physics Transplant", errors)
-    if start and backend == "reactor":
+    if not chain:
+        _emit(progress, STEP_VERIFY, "running", "tracking + fitting both clips")
+        bundle.vanilla = _audit(v_video, composed, target, target.calibration, "Vanilla PAN 2", errors)
+        bundle.transplanted = _audit(t_video, composed, target, target.calibration, "Physics Transplant", errors)
+    if start and backend == "reactor" and not chain:
         for vid, aud in ((v_video, bundle.vanilla), (t_video, bundle.transplanted)):
             if vid is not None and aud is not None:
                 aud.starting_image_url = keep_start_frame(vid, start)
                 _write_audit(vid, aud)
-    _emit(progress, STEP_VERIFY, "done",
-          f"vanilla {_verify_detail(bundle.vanilla)} | transplanted {_verify_detail(bundle.transplanted)}")
+    if not chain:
+        _emit(progress, STEP_VERIFY, "done",
+              f"vanilla {_verify_detail(bundle.vanilla)} | transplanted {_verify_detail(bundle.transplanted)}")
 
     # 5) pair
     start_ref = str(Path(start).relative_to(config.ROOT)).replace("\\", "/") if start and _under(start, config.ROOT) else start

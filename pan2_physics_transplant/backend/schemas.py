@@ -167,6 +167,10 @@ class RolloutAudit(BaseModel):
     card_gate: Optional[str] = None
     rejected_sample_url: Optional[str] = None     # PAN-3 rejected-sample download, when one was written
     starting_image_url: Optional[str] = None      # real-photo frame 0, when the clip started from one
+    # training-grade quality gate: can this clip's measurement be trusted as a PAN-3 training label?
+    track_method: str = "color"                   # "color" | "motion"
+    training_grade: Optional[bool] = None         # None = not checked (older audits)
+    quality_issues: list[str] = Field(default_factory=list)
 
 
 class ComposedScript(BaseModel):
