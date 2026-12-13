@@ -176,9 +176,7 @@ can be trusted (`audit.training_grade`, reasons in `audit.quality_issues`):
 - **The mock is synthetic.** `MockPAN2Client` renders scenes from simple kinematics and imitates PAN 2's known
   failure modes (Earth prior on the Moon, carpet friction on ice). Mock results show that the pipeline works, not
   that PAN 2 does. The benchmark says so in its `note`.
-- **Tracker assumptions.** The tracker expects a locked-off camera and a single **neon-orange** ball or puck that
-  nothing else in the frame shares. A moving camera, motion blur, occlusion or a second orange object will give
-  INCONCLUSIVE (by design) or a wrong measurement.
+- **Tracker assumptions.** The tracker expects a locked-off camera and a single moving ball or puck. In live mode it uses motion-based background subtraction + tracklets (working on natural white golf balls with no painted props) and falls back to colour tracking when appropriate. A moving camera, heavy motion blur, occlusion, or a second moving ball gives INCONCLUSIVE or non-training-grade by design.
 - **Calibration.** Pixels are converted to metres in one of three ways. `flagstick`: a 2 m white stick in frame 0.
   `drop_height`: the known 1.5 m drop of the ball centre. `fixed`: a scale bar, or a scale inherited from a probe
   shot with the same camera, as in the chained mystery shot. If the generated scene doesn't contain the reference
