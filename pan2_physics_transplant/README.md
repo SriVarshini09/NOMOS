@@ -70,6 +70,45 @@ rollout takes minutes, so the vanilla and transplanted clips are generated concu
 mixed across backends: a card made by the mock is not reused for a live run. The mystery chain uploads the probe's
 `last_frame.png` as the starting frame of clip 2.
 
+**First thing at the venue: the smoke test.** It makes ONE real FastPAN2 call (Moon Drop) and prints every HTTP
+status, the raw final response with signed URLs shortened, the downloaded files, `data.clip.caption` and
+`rewrite_status`, the video's fps/size/frame count, and what the tracker measures. The report is saved as
+`smoke_report.json` next to the clip. Exit code 0 means the API and response schema are OK, 1 means a problem was
+found, 2 means no key.
+
+```
+python -m scripts.smoke_live              # live (needs the key)
+python -m scripts.smoke_live --selftest   # same flow against a simulated Reactor API, no key
+```
+
+## Live-video resilience
+
+Real PAN 2 clips are messier than the mock, so every video panel has a **Fix tracking ▾** menu. Each fix re-runs
+the tracker on the cached MP4. Nothing is regenerated.
+
+- **Calibrate scale (2 clicks):** jumps to frame 0. You click both ends of something of known length, such as the
+  2 m flagstick or the 1 m scale bar, and the clip's px/m is set to `pixels / metres`. The audit, its bundle and the
+  PAN-3 pair verdict are recomputed. The original audit is kept as `audit_original.json`.
+- **Pick ball colour (1 click):** you click the ball. Its median HSV ± a tolerance becomes the tracking range, with
+  hue wrap-around for red balls. A colour that would also match more than 3 % of the frame is refused. By default
+  the colour is also used for future runs (`data/tracking_defaults.json`; clear it with the ✕ chip in the top bar).
+- **Reset fixes:** goes back to the pipeline's own calibration and colour.
+- **Camera-motion gate:** sparse Lucas-Kanade optical flow runs on background corners, with the ball masked out. If
+  the median frame-to-frame background shift is above 1.0 px, the clip is marked `INCONCLUSIVE` with
+  `violation_reason = "camera motion detected"`. A moving camera would turn pixel motion into fake physics.
+
+The vanilla video also shows a cyan **ghost ball**. It moves where the composed law says the ball should be, starting
+from the measured launch state, so viewers can see the clip diverge frame by frame.
+
+**Export 20 s X clip** (button, or `python -m scripts.export_social_clip [--scenario lunar_golf] [--no-mystery]`)
+renders a 1280x720 H.264 MP4 into `data/exports/`:
+- 3 s card snap;
+- 10 s matched-seed split screen at 0.5x, with the ghost arc, the tracked and verified arcs, and `Measured g` and
+  status badges burned in;
+- 7 s Mystery Dome probe reveal.
+
+Mock data is always tagged SYNTHETIC.
+
 ## HTTP API
 
 | Method | Path | Body | Returns |
@@ -88,6 +127,12 @@ mixed across backends: a card made by the mock is not reused for a live run. The
 | GET | `/api/benchmark` | | BenchmarkSummary (404 if none) |
 | POST | `/api/benchmark/run` | `{}` | `{"job_id"}` → BenchmarkSummary |
 | GET | `/api/export-pair/{pair_id}` | | PAN 3 preference pair as a download (`pan3_pair_<id>.json`) |
+| POST | `/api/runs/{run_id}/calibrate` | `{"p1":[x,y],"p2":[x,y],"length_m"}` | re-audit: `{"audit","card","bundle","role","px_per_meter"}` |
+| POST | `/api/runs/{run_id}/ball-color` | `{"t","x","y","apply_to_future"}` | re-audit + `"hsv"` |
+| POST | `/api/runs/{run_id}/reset-tracking` | `{}` | re-audit with the pipeline's settings |
+| GET / DELETE | `/api/tracking-defaults` | | picked ball colour for future runs / clear it |
+| POST | `/api/export-social` | `{"scenario_id","include_mystery"}` | `{"job_id"}` → `{"url":"/exports/…mp4","duration_s","width","height"}` (409 if one is running) |
+| GET | `/exports/<file>.mp4` | | exported X clips |
 
 ## Verdicts
 

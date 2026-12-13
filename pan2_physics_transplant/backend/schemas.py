@@ -31,6 +31,7 @@ class CalibrationSpec(BaseModel):
     px_per_meter_hint: Optional[float] = None
     allow_hint_fallback: bool = False
     view: View = "side"
+    label: Optional[str] = None     # display name for a fixed calibration, e.g. "manual (2-point, 2.00 m)"
 
 
 class SourceSpec(BaseModel):

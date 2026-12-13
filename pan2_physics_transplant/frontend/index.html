@@ -30,6 +30,7 @@
     </div>
     <nav class="segmented" id="scenarioSeg" aria-label="Scenario"></nav>
     <div class="topbar-right">
+      <span class="badge badge-amber color-chip" id="colorChip" hidden title="A custom ball colour is used for tracking new runs">Ball colour: custom<button type="button" id="colorChipX" title="Clear the custom ball colour" aria-label="Clear the custom ball colour">✕</button></span>
       <span class="badge badge-muted" id="backendBadge" title="Backend status">BACKEND …</span>
       <div class="tabs" role="tablist">
         <button class="tab active" data-tab="console" role="tab">Console</button>
@@ -63,24 +64,44 @@
         <div class="vpanel" id="panelL">
           <div class="vhead">
             <div class="vlabel" id="labelL">VANILLA PAN 2</div>
-            <div class="vchips"><span class="fault-slot" id="faultL"></span><span class="chip" id="chipL"></span></div>
+            <div class="vchips">
+              <div class="fix-wrap" id="fixWrapL" hidden>
+                <button class="btn-fix" id="fixBtnL" type="button" aria-haspopup="menu" aria-expanded="false" title="Fix tracking: repair the ball tracking for this clip">Fix<span class="fix-word"> tracking</span> <span class="caret">▾</span></button>
+                <div class="fix-menu" id="fixMenuL" role="menu" hidden>
+                  <button type="button" role="menuitem" data-act="calibrate">Calibrate scale <small>(2 clicks)</small></button>
+                  <button type="button" role="menuitem" data-act="color">Pick ball colour <small>(1 click)</small></button>
+                  <button type="button" role="menuitem" data-act="reset" class="fm-reset">Reset fixes</button>
+                </div>
+              </div>
+              <span class="fault-slot" id="faultL"></span><span class="fix-hint" id="fixHintL" hidden>Tracking failed — fix it</span><span class="chip" id="chipL"></span></div>
           </div>
           <div class="vwrap" id="wrapL">
             <video id="videoL" muted playsinline preload="auto"></video>
             <div class="vplaceholder" id="phL" hidden></div>
             <canvas class="overlay" id="canvasL"></canvas>
+            <div class="fix-bar" id="fixBarL" hidden></div>
           </div>
           <div class="verifier" id="verifierL"></div>
         </div>
         <div class="vpanel" id="panelR">
           <div class="vhead">
             <div class="vlabel" id="labelR">TRANSPLANTED PAN 2</div>
-            <div class="vchips"><span class="fault-slot" id="faultR"></span><span class="chip" id="chipR"></span></div>
+            <div class="vchips">
+              <div class="fix-wrap" id="fixWrapR" hidden>
+                <button class="btn-fix" id="fixBtnR" type="button" aria-haspopup="menu" aria-expanded="false" title="Fix tracking: repair the ball tracking for this clip">Fix<span class="fix-word"> tracking</span> <span class="caret">▾</span></button>
+                <div class="fix-menu" id="fixMenuR" role="menu" hidden>
+                  <button type="button" role="menuitem" data-act="calibrate">Calibrate scale <small>(2 clicks)</small></button>
+                  <button type="button" role="menuitem" data-act="color">Pick ball colour <small>(1 click)</small></button>
+                  <button type="button" role="menuitem" data-act="reset" class="fm-reset">Reset fixes</button>
+                </div>
+              </div>
+              <span class="fault-slot" id="faultR"></span><span class="fix-hint" id="fixHintR" hidden>Tracking failed — fix it</span><span class="chip" id="chipR"></span></div>
           </div>
           <div class="vwrap" id="wrapR">
             <video id="videoR" muted playsinline preload="auto"></video>
             <div class="vplaceholder" id="phR" hidden></div>
             <canvas class="overlay" id="canvasR"></canvas>
+            <div class="fix-bar" id="fixBarR" hidden></div>
           </div>
           <div class="verifier" id="verifierR"></div>
         </div>
@@ -117,6 +138,7 @@
           <button class="btn btn-accent-outline" id="exportBtn" disabled>Export PAN-3 Preference Pair (.json)</button>
           <div class="export-note" id="exportNote"></div>
         </div>
+        <button class="btn" id="socialBtn" type="button" title="Render a 20 s 1280×720 side-by-side clip for X">Export 20 s X clip</button>
         <span class="actions-sep"></span>
         <label class="seed">Seed <input type="number" id="seedInput" value="1000" min="0" step="1" class="mono"></label>
         <label class="reprobe" title="Re-measure the source Physics Cards instead of reusing frozen ones"><input type="checkbox" id="reprobeChk"> Re-probe cards</label>

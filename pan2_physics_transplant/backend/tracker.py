@@ -66,6 +66,13 @@ class Track:
     width: int
     height: int
     points: list[Optional[tuple[float, float, float]]] = field(default_factory=list)
+    # per-frame median background shift (px, full resolution) from sparse optical flow; [0] = 0
+    camera_shift: list[float] = field(default_factory=list)
+
+    def camera_motion_px(self) -> float:
+        """Median frame-to-frame background shift over the clip (0 for a locked tripod camera)."""
+        vals = [s for s in self.camera_shift[1:] if s is not None]
+        return float(np.median(vals)) if vals else 0.0
 
     def detected_indices(self, i0: int = 0, i1: Optional[int] = None) -> list[int]:
         i1 = len(self.points) if i1 is None else min(i1, len(self.points))
@@ -81,10 +88,76 @@ class Track:
         return float(np.median(rs)) if rs else 0.0
 
 
+def _hsv_mask(hsv: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """inRange that also handles hue wrap-around (lo H > hi H means e.g. red: 172..179 + 0..6)."""
+    if int(lo[0]) <= int(hi[0]):
+        return cv2.inRange(hsv, lo, hi)
+    a = cv2.inRange(hsv, np.array([lo[0], lo[1], lo[2]], np.uint8), np.array([179, hi[1], hi[2]], np.uint8))
+    b = cv2.inRange(hsv, np.array([0, lo[1], lo[2]], np.uint8), np.array([hi[0], hi[1], hi[2]], np.uint8))
+    return cv2.bitwise_or(a, b)
+
+
+def _read_frame_at(video_path: str, t_s: float) -> Optional[np.ndarray]:
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        if not cap.isOpened():
+            return None
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
+        target = max(0, int(round(t_s * fps)))
+        frame = None
+        for _ in range(target + 1):  # sequential read: exact frame, no keyframe-seek surprises
+            ok, f = cap.read()
+            if not ok:
+                break
+            frame = f
+        return frame
+    finally:
+        cap.release()
+
+
+def sample_ball_hsv(video_path: str, t_s: float, x: float, y: float, radius_px: int = 5
+                    ) -> tuple[Optional[tuple[int, int, int]], Optional[tuple[int, int, int]], dict]:
+    """Build a tracking HSV range from a user click on the ball at time t_s.
+
+    Returns (hsv_lo, hsv_hi, info). info has the sampled median HSV and how much of the frame the
+    range also matches (a range that lights up the background is useless and is rejected).
+    """
+    frame = _read_frame_at(video_path, t_s)
+    if frame is None:
+        return None, None, {"error": "could not read frame"}
+    h, w = frame.shape[:2]
+    xi, yi = int(round(x)), int(round(y))
+    if not (0 <= xi < w and 0 <= yi < h):
+        return None, None, {"error": f"click ({xi}, {yi}) is outside the {w}x{h} frame"}
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    yy, xx = np.ogrid[:h, :w]
+    disk = (xx - xi) ** 2 + (yy - yi) ** 2 <= radius_px ** 2
+    px = hsv[disk].astype(np.int32)
+    # circular median for hue (0..179)
+    ang = px[:, 0] * (2 * np.pi / 180.0)
+    hue = int(round((np.degrees(np.arctan2(np.median(np.sin(ang)), np.median(np.cos(ang)))) / 2.0) % 180))
+    sat, val = int(np.median(px[:, 1])), int(np.median(px[:, 2]))
+    info = {"sampled_hsv": [hue, sat, val]}
+    if sat < 60 or val < 60:
+        info["error"] = (f"clicked colour is too grey/dark to track (S={sat}, V={val}); "
+                         "click the centre of the ball")
+        return None, None, info
+    dh = 9
+    lo = ((hue - dh) % 180, max(50, sat - 80), max(50, val - 90))
+    hi = ((hue + dh) % 180, 255, 255)
+    cover = float(np.count_nonzero(_hsv_mask(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)))) / (h * w)
+    info["frame_coverage"] = round(cover, 5)
+    if cover > 0.03:
+        info["error"] = (f"that colour covers {cover:.1%} of the frame — it would track the background, "
+                         "not the ball")
+        return None, None, info
+    return lo, hi, info
+
+
 def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float, kernel: np.ndarray,
                  prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, lo, hi)
+    mask = _hsv_mask(hsv, lo, hi)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -127,7 +200,9 @@ def track_ball(video_path: str, hsv_lo=BALL_HSV_LO, hsv_hi=BALL_HSV_HI, min_radi
     hi = np.array(hsv_hi, dtype=np.uint8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     points: list[Optional[tuple[float, float, float]]] = []
+    shifts: list[float] = []
     prev = None
+    prev_gray = None
     w = h = 0
     while True:
         ok, frame = cap.read()
@@ -135,11 +210,46 @@ def track_ball(video_path: str, hsv_lo=BALL_HSV_LO, hsv_hi=BALL_HSV_HI, min_radi
             break
         h, w = frame.shape[:2]
         p = _detect_ball(frame, lo, hi, min_radius_px, kernel, prev)
+        gray = cv2.cvtColor(cv2.resize(frame, (w // _FLOW_SCALE, h // _FLOW_SCALE),
+                                       interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        shifts.append(0.0 if prev_gray is None else _background_shift(prev_gray, gray, (prev, p)))
+        prev_gray = gray
         points.append(p)
         if p is not None:
             prev = p
     cap.release()
-    return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points)
+    return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points, camera_shift=shifts)
+
+
+# ------------------------------------------------------- camera motion
+_FLOW_SCALE = 2                  # optical flow on a half-resolution grayscale copy
+CAMERA_MOTION_MAX_PX = 1.0       # median background shift per frame (full-res px) allowed
+_FLOW_MAX_FEATURES = 150
+
+
+def _background_shift(prev_gray: np.ndarray, gray: np.ndarray,
+                      balls: tuple[Optional[tuple], Optional[tuple]]) -> float:
+    """Median displacement (full-res px) of sparse background features between two frames.
+
+    Lucas-Kanade on Shi-Tomasi corners, with a mask that removes the ball (previous and current
+    detection). Moving actors are a minority of features, so the median measures the camera.
+    """
+    mask = np.full(prev_gray.shape, 255, np.uint8)
+    for b in balls:
+        if b is not None:
+            cv2.circle(mask, (int(b[0] / _FLOW_SCALE), int(b[1] / _FLOW_SCALE)),
+                       int((3 * b[2] + 10) / _FLOW_SCALE), 0, -1)
+    pts = cv2.goodFeaturesToTrack(prev_gray, _FLOW_MAX_FEATURES, 0.01, 8, mask=mask, blockSize=7)
+    if pts is None or len(pts) < 8:
+        return 0.0  # textureless frame: no evidence of motion
+    nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, pts, None, winSize=(15, 15), maxLevel=2)
+    if nxt is None:
+        return 0.0
+    good = st.reshape(-1) == 1
+    if good.sum() < 8:
+        return 0.0
+    d = np.linalg.norm((nxt - pts).reshape(-1, 2)[good], axis=1)
+    return float(np.median(d)) * _FLOW_SCALE
 
 
 def _read_first_frame(video_path: str) -> Optional[np.ndarray]:
@@ -671,7 +781,7 @@ def _calibrate(video_path: str, track: Track, spec: CalibrationSpec, seg: Option
                ) -> tuple[Optional[float], str]:
     hint = spec.px_per_meter_hint if (spec.px_per_meter_hint and spec.px_per_meter_hint > 0) else None
     if spec.method == "fixed":
-        return (hint, "fixed") if hint else (None, "fixed calibration without px_per_meter_hint")
+        return (hint, spec.label or "fixed") if hint else (None, "fixed calibration without px_per_meter_hint")
     if spec.method == "flagstick":
         ppm, why = _flagstick_ppm(_read_first_frame(video_path), spec.ref_m)
     elif spec.method == "drop_height":
@@ -801,6 +911,12 @@ def _audit(video: VideoResult, track: Track, m: Optional[_Measurement], expected
 
     if track.n_frames == 0:
         return inconclusive("could not read video")
+    cam = track.camera_motion_px()
+    if cam > CAMERA_MOTION_MAX_PX:
+        # A moving camera turns pixel motion into fake physics: refuse to measure.
+        return RolloutAudit(**base, measured_params={"camera_shift_px": round(cam, 3)}, physics_error_pct=None,
+                            status="INCONCLUSIVE", fault_source="TRACKING",
+                            violation_reason="camera motion detected")
     if n_det < MIN_DETECTIONS:
         return inconclusive(f"ball detected in {n_det} frames (< {MIN_DETECTIONS})")
     if ratio < MIN_DETECTION_RATIO:
@@ -889,9 +1005,12 @@ def _keys_for(law_type: str, view: str, primary: str) -> list[str]:
 
 def audit_rollout(video: VideoResult, expected_params: dict[str, float], law_type: str, primary_param: str,
                   calibration: CalibrationSpec, label: str = "", analysis_window_s: Optional[tuple[float, float]] = None,
-                  tolerance_pct: float = VERIFY_TOLERANCE_PCT) -> RolloutAudit:
-    """Track -> calibrate -> fit -> compare measured[primary] vs expected."""
-    track = track_ball(video.video_path)
+                  tolerance_pct: float = VERIFY_TOLERANCE_PCT, hsv_lo=None, hsv_hi=None) -> RolloutAudit:
+    """Track -> calibrate -> fit -> compare measured[primary] vs expected.
+
+    hsv_lo/hsv_hi override the default neon-orange range (set by the UI's click-the-ball picker).
+    """
+    track = track_ball(video.video_path, hsv_lo or BALL_HSV_LO, hsv_hi or BALL_HSV_HI)
     i0, i1 = _window_indices(track, analysis_window_s)
     tw = _windowed(track, i0, i1) if analysis_window_s else track
     m = _measure(video.video_path, tw, calibration, law_type) if track.n_frames else None
@@ -899,11 +1018,11 @@ def audit_rollout(video: VideoResult, expected_params: dict[str, float], law_typ
                   analysis_window_s, tolerance_pct, _keys_for(law_type, calibration.view, primary_param))
 
 
-def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_id: str
-                 ) -> tuple[Optional[PhysicsCard], RolloutAudit]:
+def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_id: str,
+                 hsv_lo=None, hsv_hi=None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
     """Measure a source clip's law. Returns (card or None if INCONCLUSIVE, probe audit)."""
     cal = source.calibration
-    track = track_ball(video.video_path)
+    track = track_ball(video.video_path, hsv_lo or BALL_HSV_LO, hsv_hi or BALL_HSV_HI)
     window = source.analysis_window_s
     i0, i1 = _window_indices(track, window)
     tw = _windowed(track, i0, i1) if window else track

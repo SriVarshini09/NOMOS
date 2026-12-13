@@ -7,3 +7,5 @@ data/_test/
 data/cards/
 data/bundles/
 data/pairs/
+data/exports/
+data/tracking_defaults.json

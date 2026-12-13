@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Literal
 
@@ -201,6 +202,112 @@ def export_pair(pair_id: str):
         raise HTTPException(404, f"unknown pair {pair_id!r}")
     return JSONResponse(pair, headers={
         "Content-Disposition": f'attachment; filename="pan3_pair_{pair_id}.json"'})
+
+
+# --------------------------------------------------------------- manual tracking fixes
+class CalibrateRequest(BaseModel):
+    p1: list[float]
+    p2: list[float]
+    length_m: float
+
+
+class BallColorRequest(BaseModel):
+    t: float = 0.0
+    x: float
+    y: float
+    apply_to_future: bool = True
+
+
+def _tuning_call(fn, *args, **kwargs):
+    from . import tuning
+
+    try:
+        return fn(*args, **kwargs)
+    except tuning.TuningError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # keep the stage alive; surface the reason
+        logging.getLogger(__name__).exception("tracking fix failed")
+        raise HTTPException(500, f"re-audit failed: {exc}")
+
+
+@app.post("/api/runs/{run_id}/calibrate")
+def calibrate_run(run_id: str, req: CalibrateRequest):
+    """Click-to-calibrate: two points `length_m` apart in video pixels -> px/m -> re-audit."""
+    from . import tuning
+
+    return _tuning_call(tuning.calibrate_points, run_id, req.p1, req.p2, req.length_m)
+
+
+@app.post("/api/runs/{run_id}/ball-color")
+def ball_color(run_id: str, req: BallColorRequest):
+    """Click-the-ball: sample its HSV at (x, y, t), track that colour, re-audit."""
+    from . import tuning
+
+    return _tuning_call(tuning.pick_ball_color, run_id, req.t, req.x, req.y, req.apply_to_future)
+
+
+@app.post("/api/runs/{run_id}/reset-tracking")
+def reset_tracking(run_id: str):
+    from . import tuning
+
+    return _tuning_call(tuning.reset_overrides, run_id)
+
+
+@app.get("/api/tracking-defaults")
+def get_tracking_defaults():
+    from . import tuning
+
+    return tuning.tracking_defaults()
+
+
+@app.delete("/api/tracking-defaults")
+def clear_tracking_defaults():
+    from . import tuning
+
+    tuning.clear_tracking_defaults()
+    return {"cleared": True}
+
+
+# --------------------------------------------------------------- 20 s X demo clip
+class SocialRequest(BaseModel):
+    scenario_id: str = "lunar_golf"
+    include_mystery: bool = True
+
+
+SOCIAL_STEPS = ["Load cached runs", "Render frames", "Encode MP4 (ffmpeg)"]
+_SOCIAL_LOCK = threading.Lock()  # one export at a time: each one decodes three clips into memory
+
+
+@app.post("/api/export-social")
+def export_social(req: SocialRequest | None = None):
+    req = req or SocialRequest()
+    _scenario_or_404(req.scenario_id)
+
+    if not _SOCIAL_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "an X clip export is already running — wait for it to finish")
+
+    def work(progress):
+        from . import social
+
+        try:
+            return social.export_social_clip(req.scenario_id, include_mystery=req.include_mystery,
+                                             progress=progress)
+        finally:
+            _SOCIAL_LOCK.release()
+
+    job = jobs.start_job("social", SOCIAL_STEPS, work)
+    return {"job_id": job.job_id}
+
+
+@app.get("/exports/{filename}", include_in_schema=False)
+@app.head("/exports/{filename}", include_in_schema=False)
+def export_file(filename: str):
+    if not _safe_part(filename) or not filename.endswith(".mp4"):
+        raise HTTPException(404, "not found")
+    path = Path(config.DATA_DIR) / "exports" / filename
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="video/mp4", filename=filename)
 
 
 def main() -> None:

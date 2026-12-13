@@ -172,6 +172,9 @@ const state = {
   jobRunning: false,
   benchmark: null,
 };
+// "Fix tracking" click tool (one at a time): key = "L"|"R", mode = "calibrate"|"color",
+// pts = clicked points in VIDEO pixel space, hover = live pointer position (video px)
+const fix = { key: null, mode: null, pts: [], hover: null, busy: false, length: 1, els: null };
 const scenarioById = (id) => state.scenarios.find((s) => s.id === id) || null;
 const currentScenario = () => scenarioById(state.scenarioId);
 
@@ -211,6 +214,11 @@ const sides = {
   L: { key: "L", video: $("#videoL"), canvas: $("#canvasL"), wrap: $("#wrapL"), ph: $("#phL"), chip: $("#chipL"), faultSlot: $("#faultL"), label: $("#labelL"), ver: $("#verifierL"), audit: null, failed: false, src: "", loadToken: 0 },
   R: { key: "R", video: $("#videoR"), canvas: $("#canvasR"), wrap: $("#wrapR"), ph: $("#phR"), chip: $("#chipR"), faultSlot: $("#faultR"), label: $("#labelR"), ver: $("#verifierR"), audit: null, failed: false, src: "", loadToken: 0 },
 };
+
+for (const s of Object.values(sides)) {
+  const k = s.key;
+  Object.assign(s, { fixWrap: $(`#fixWrap${k}`), fixBtn: $(`#fixBtn${k}`), fixMenu: $(`#fixMenu${k}`), fixHint: $(`#fixHint${k}`), fixBar: $(`#fixBar${k}`) });
+}
 const clock = { t: 0, playing: false, rate: 1, loop: true, last: performance.now(), onEnded: null, dragging: false };
 
 for (const s of Object.values(sides)) {
@@ -251,6 +259,13 @@ function loadClip(url) {
 // sealed = the Mystery Dome probe before its reveal: play the clip, but hide the measured law
 function renderChip(s) {
   const audit = s.audit;
+  // "Fix tracking" tools: available whenever this side shows a run; nag when tracking failed
+  const failed = !!audit && audit.status === "INCONCLUSIVE";
+  s.fixWrap.hidden = !audit?.run_id;
+  s.fixBtn.classList.toggle("attn", failed);
+  s.fixHint.hidden = !failed;
+  s.fixHint.parentElement.classList.toggle("has-hint", failed);
+  if (!audit?.run_id) closeFixMenus();
   if (s.sealed && audit) {
     s.chip.className = "chip chip-inconclusive";
     s.chip.textContent = "LAW UNKNOWN";
@@ -272,6 +287,7 @@ function unsealSide(key) {
 
 function setSide(key, audit, label, { sealed = false } = {}) {
   const s = sides[key];
+  if (fix.key === key && (audit?.run_id || null) !== (s.audit?.run_id || null)) cancelFix();
   s.audit = audit || null;
   s.sealed = sealed;
   s.label.textContent = label;
@@ -394,7 +410,93 @@ function displayRect(s) {
   const vw = (isNum(a?.width) && a.width > 0) ? a.width : (s.video.videoWidth || 1248);
   const vh = (isNum(a?.height) && a.height > 0) ? a.height : (s.video.videoHeight || 704);
   const sc = Math.min(w / vw, hh / vh);
-  return { w, h: hh, sc, ox: (w - vw * sc) / 2, oy: (hh - vh * sc) / 2 };
+  return { w, h: hh, sc, ox: (w - vw * sc) / 2, oy: (hh - vh * sc) / 2, vw, vh };
+}
+
+// Position on a [[t, x, y], ...] path at time t, linearly interpolated.
+// null before the path starts; after it ends, the last point with done=true.
+function interpPath(pts, t) {
+  const n = pts.length;
+  if (!n || t < pts[0][0] - 1e-6) return null;
+  const last = pts[n - 1];
+  if (t >= last[0]) return { x: last[1], y: last[2], done: t > last[0] + 1e-6 };
+  let lo = 0, hi = n - 1; // invariant: pts[lo][0] <= t < pts[hi][0]
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid][0] <= t) lo = mid; else hi = mid;
+  }
+  const a = pts[lo], b = pts[hi];
+  const span = b[0] - a[0];
+  const f = span > 0 ? (t - a[0]) / span : 0;
+  return { x: a[1] + (b[1] - a[1]) * f, y: a[2] + (b[2] - a[2]) * f, done: false };
+}
+
+const GHOST_R_PX = 10; // ghost ball radius in video pixels
+function drawGhostBall(ctx, r, k, g) {
+  const x = r.ox + g.x * r.sc, y = r.oy + g.y * r.sc;
+  const rad = Math.max(4, GHOST_R_PX * r.sc);
+  ctx.save();
+  ctx.setLineDash([]);
+  ctx.globalAlpha = g.done ? 0.38 : 1;
+  ctx.shadowColor = "rgba(56,225,255,0.9)";
+  ctx.shadowBlur = 16;
+  ctx.fillStyle = "rgba(56,225,255,0.45)";
+  ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = "rgba(56,225,255,0.95)";
+  ctx.beginPath(); ctx.arc(x, y, rad + 1.5, 0, Math.PI * 2); ctx.stroke();
+  ctx.font = `800 ${Math.round(9 * k + 2)}px ui-monospace, Consolas, monospace`;
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(0,0,0,0.95)";
+  ctx.shadowBlur = 4;
+  ctx.fillStyle = "rgba(190,246,255,0.95)";
+  const lx = x + rad + 5 + ctx.measureText("LAW").width > r.w - 4 ? x - rad - 5 - ctx.measureText("LAW").width : x + rad + 5;
+  ctx.fillText("LAW", lx, y - rad * 0.6);
+  ctx.restore();
+}
+
+// Fix-tool markers (calibration points / picked ball centre), in video pixel space.
+function drawFixMarks(ctx, r, s) {
+  if (fix.key !== s.key) return;
+  const X = (x) => r.ox + x * r.sc, Y = (y) => r.oy + y * r.sc;
+  const pts = fix.pts.slice();
+  if (fix.mode === "calibrate" && pts.length === 1 && fix.hover && !fix.busy) pts.push([fix.hover.x, fix.hover.y, true]);
+  ctx.save();
+  ctx.strokeStyle = "#38e1ff";
+  ctx.fillStyle = "#38e1ff";
+  ctx.shadowColor = "rgba(0,0,0,0.9)";
+  ctx.shadowBlur = 4;
+  if (fix.mode === "calibrate" && pts.length === 2) {
+    const [a, b] = pts;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(b[2] ? [6, 5] : []);
+    ctx.beginPath(); ctx.moveTo(X(a[0]), Y(a[1])); ctx.lineTo(X(b[0]), Y(b[1])); ctx.stroke();
+    ctx.setLineDash([]);
+    const dpx = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const txt = `${Math.round(dpx)} px`;
+    ctx.font = "700 12px ui-monospace, Consolas, monospace";
+    const tw = ctx.measureText(txt).width;
+    const mx = (X(a[0]) + X(b[0])) / 2, my = (Y(a[1]) + Y(b[1])) / 2;
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(6,16,24,0.88)";
+    roundRect(ctx, mx - tw / 2 - 6, my - 22, tw + 12, 18, 5); ctx.fill();
+    ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = "#bdf4ff";
+    ctx.textBaseline = "middle";
+    ctx.fillText(txt, mx - tw / 2, my - 13);
+  }
+  for (const p of pts) {
+    if (p[2]) continue; // hover end of the rubber band: no marker
+    const x = X(p[0]), y = Y(p[1]);
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x - 12, y); ctx.lineTo(x - 3, y); ctx.moveTo(x + 3, y); ctx.lineTo(x + 12, y);
+    ctx.moveTo(x, y - 12); ctx.lineTo(x, y - 3); ctx.moveTo(x, y + 3); ctx.lineTo(x, y + 12);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function violationPoint(a) {
@@ -430,6 +532,9 @@ function drawOverlay(s, t, now) {
 
   // law prediction (dashed)
   const exp = (a.expected_xy || []).filter((p) => Array.isArray(p) && p.length >= 3);
+  // ghost ball: vanilla (left, split view) side only — never on a sealed probe
+  const ghost = state.showPredicted && s.key === "L" && state.mode === "split" && !s.sealed && exp.length
+    ? interpPath(exp, t) : null;
   if (state.showPredicted && exp.length > 1) {
     ctx.save();
     ctx.setLineDash([9 * k, 7 * k]);
@@ -442,7 +547,8 @@ function drawOverlay(s, t, now) {
     ctx.stroke();
     // ghost ball at current time on the prediction
     const ep = lastAtOrBefore(exp, t);
-    if (ep && t > exp[0][0]) {
+    const ghostSide = s.key === "L" && state.mode === "split" && !s.sealed; // full ghost ball drawn below
+    if (ep && t > exp[0][0] && !ghostSide) {
       ctx.setLineDash([]);
       ctx.lineWidth = 1.5 * k;
       ctx.beginPath();
@@ -478,6 +584,9 @@ function drawOverlay(s, t, now) {
     }
   }
 
+  // ghost ball: where the expected law says the ball is right now
+  if (ghost) drawGhostBall(ctx, r, k, ghost);
+
   // first violation marker
   const vp = violationPoint(a);
   const flashing = now < state.flashUntil;
@@ -510,6 +619,8 @@ function drawOverlay(s, t, now) {
     ctx.fillText(txt, lx + 8, ly + ph / 2 + 1);
     ctx.restore();
   }
+
+  drawFixMarks(ctx, r, s);
 }
 function lastAtOrBefore(pts, t) {
   let r = null;
@@ -814,6 +925,7 @@ async function exportPair() {
 
 // ------------------------------------------------------------------ stage modes
 function setMode(mode) {
+  if (mode !== state.mode) { cancelFix(); closeFixMenus(); }
   state.mode = mode;
   fitSoon();
   $("#emptyState").hidden = mode !== "empty";
@@ -922,6 +1034,8 @@ async function runStory(bundle) {
   if (!bundle) return;
   const token = ++state.story.token;
   const alive = () => token === state.story.token && state.scenarioId === bundle.scenario_id;
+  // a manual tracking fix may have replaced the bundle mid-story: continue with the fresh one
+  const fresh = () => state.bundles.get(bundle.scenario_id) || bundle;
   hideReveal();
   // (a) probe clip full width
   state.story.phase = "probe";
@@ -933,6 +1047,7 @@ async function runStory(bundle) {
   seek(0);
   await new Promise((resolve) => { clock.onEnded = resolve; play(); });
   if (!alive()) return;
+  bundle = fresh();
   pause();
   // (b) reveal the extracted card
   state.story.phase = "reveal";
@@ -941,12 +1056,14 @@ async function runStory(bundle) {
   renderCards(bundle, { revealed: true });
   await sleep(2300);
   if (!alive()) return;
+  bundle = fresh();
   // (c) solved + chain thumbnail
   state.story.phase = "solved";
   setBanner("solved", bundle);
   hideReveal();
   await sleep(500);
   if (!alive()) return;
+  bundle = fresh();
   finishStory(bundle, true);
 }
 
@@ -965,7 +1082,9 @@ function finishStory(bundle, animate) {
 }
 
 // ------------------------------------------------------------------ bundle loading
-function loadBundle(bundle, { animate = true, story = false } = {}) {
+// keepView: refresh in place after a manual tracking fix — no card snap, no story restart,
+// stay on the probe view if it is showing (unsealed), keep loop/playback time.
+function loadBundle(bundle, { animate = true, story = false, keepView = false } = {}) {
   state.bundle = bundle;
   fitSoon();
   if (bundle?.scenario_id) state.bundles.set(bundle.scenario_id, bundle);
@@ -973,6 +1092,16 @@ function loadBundle(bundle, { animate = true, story = false } = {}) {
   renderMeta(bundle);
   renderCaptions(bundle);
   if (bundle?.seed != null) $("#seedInput").value = bundle.seed;
+  if (keepView && bundle) {
+    if (bundle.kind === "mystery" && state.mode === "probe") {
+      renderCards(bundle, {});
+      setSide("L", bundle.probe || null, "CLIP 1 · PROBE DROP");
+    } else {
+      renderCards(bundle, {});
+      showSplit(bundle);
+    }
+    return;
+  }
   if (bundle?.kind === "mystery") {
     if (story) { runStory(bundle); return; }
     enterMysteryReady(bundle);
@@ -993,6 +1122,8 @@ async function selectScenario(id) {
   if (!scenarioById(id)) return;
   state.scenarioId = id;
   state.story.token++;
+  cancelFix();
+  closeFixMenus();
   window.scrollTo(0, 0);
   clock.onEnded = null;
   for (const b of document.querySelectorAll("#scenarioSeg button")) b.classList.toggle("active", b.dataset.id === id);
@@ -1072,6 +1203,7 @@ function setRunning(on) {
   state.jobRunning = on;
   $("#runBtn").disabled = on;
   $("#runBtn").textContent = on ? "Running…" : "Run Live";
+  $("#socialBtn").disabled = on;
   const bb = $("#benchRunBtn");
   if (bb) { bb.disabled = on; bb.textContent = on ? "Running…" : "Run benchmark"; }
 }
@@ -1107,6 +1239,259 @@ async function runLive() {
   }
 }
 
+// ------------------------------------------------------------------ fix tracking (manual repair of messy live clips)
+function closeFixMenus(exceptKey = null) {
+  for (const s of Object.values(sides)) {
+    if (s.key === exceptKey || !s.fixMenu) continue;
+    s.fixMenu.hidden = true;
+    s.fixBtn.setAttribute("aria-expanded", "false");
+  }
+}
+function toggleFixMenu(key) {
+  const s = sides[key];
+  const open = s.fixMenu.hidden;
+  closeFixMenus(key);
+  s.fixMenu.hidden = !open;
+  s.fixBtn.setAttribute("aria-expanded", String(open));
+}
+
+// role of the run shown on a side (for patching state.bundle when the response has no bundle)
+function sideRole(s) {
+  if (state.mode === "probe") return "probe";
+  return s.key === "L" ? "vanilla" : "transplanted";
+}
+
+// Reference length to pre-fill: target ref_m, else 1.0 m scale bar (top views), else 1.0 for probes.
+function defaultRefLength(s) {
+  if (sideRole(s) === "probe") return 1.0;
+  const cal = currentScenario()?.target?.calibration || {};
+  if (isNum(cal.ref_m) && cal.ref_m > 0) return cal.ref_m;
+  if (cal.view === "top") return 1.0;
+  return 2.0; // side views: the 2 m flagstick
+}
+
+// display (client) coordinates -> video pixel coordinates, with the same letterbox math as the overlay
+function eventToVideo(s, e) {
+  const rect = s.canvas.getBoundingClientRect();
+  const r = displayRect(s);
+  const dx = (e.clientX - rect.left) * (rect.width ? r.w / rect.width : 1);
+  const dy = (e.clientY - rect.top) * (rect.height ? r.h / rect.height : 1);
+  const x = (dx - r.ox) / r.sc, y = (dy - r.oy) / r.sc;
+  return { x, y, inside: x >= 0 && y >= 0 && x <= r.vw && y <= r.vh };
+}
+
+function startFix(key, mode) {
+  const s = sides[key];
+  closeFixMenus();
+  if (!s.audit?.run_id) { toast("No run on this side to fix."); return; }
+  cancelFix();
+  pause();
+  if (mode === "calibrate") seek(0);
+  Object.assign(fix, { key, mode, pts: [], hover: null, busy: false });
+  if (mode === "calibrate") fix.length = defaultRefLength(s);
+  s.wrap.classList.add("picking");
+  buildFixBar(s);
+}
+
+function cancelFix() {
+  if (!fix.key) return;
+  const s = sides[fix.key];
+  s.wrap.classList.remove("picking");
+  s.fixBar.hidden = true;
+  s.fixBar.innerHTML = "";
+  Object.assign(fix, { key: null, mode: null, pts: [], hover: null, busy: false, els: null });
+}
+
+function buildFixBar(s) {
+  const bar = s.fixBar;
+  bar.innerHTML = "";
+  bar.hidden = false;
+  const step = h("span", { class: "fb-step" });
+  const cancel = h("button", { type: "button", class: "fb-cancel", title: "Cancel (Esc)", onclick: () => cancelFix() }, "Cancel");
+  if (fix.mode === "calibrate") {
+    const inp = h("input", { type: "number", min: "0.01", step: "0.1", value: String(fix.length), "aria-label": "Reference length in metres", class: "mono" });
+    inp.addEventListener("input", () => { const v = parseFloat(inp.value); if (isNum(v)) fix.length = v; });
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+    bar.append(step, h("span", { class: "fb-text" }, "Click both ends of a reference of known length"),
+      h("span", { class: "fb-sep" }, "·"), h("label", { class: "fb-len" }, "length ", inp, " m"),
+      h("span", { class: "fb-sep" }, "·"), cancel);
+  } else {
+    bar.append(step, h("span", { class: "fb-text" }, "Click the centre of the ball"),
+      h("span", { class: "fb-sep" }, "·"), h("span", { class: "fb-hint" }, "← → step frames"),
+      h("span", { class: "fb-sep" }, "·"), cancel);
+  }
+  fix.els = { step };
+  updateFixBar();
+}
+
+function updateFixBar() {
+  if (!fix.key || !fix.els) return;
+  const s = sides[fix.key];
+  s.fixBar.classList.toggle("busy", fix.busy);
+  const st = fix.els.step;
+  st.innerHTML = "";
+  if (fix.busy) st.append(h("span", { class: "spinner" }), "Re-measuring…");
+  else st.textContent = fix.mode === "calibrate" ? `${Math.min(fix.pts.length, 2)}/2` : "1 click";
+}
+
+function onFixPointer(s, e) {
+  if (fix.key !== s.key) return;
+  const p = eventToVideo(s, e);
+  fix.hover = p.inside ? { x: p.x, y: p.y } : null;
+}
+
+function onFixClick(s, e) {
+  if (fix.key !== s.key || fix.busy) return;
+  e.preventDefault();
+  const p = eventToVideo(s, e);
+  if (!p.inside) { toast("Click inside the video frame.", "info", 2200); return; }
+  const pt = [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10];
+  if (fix.mode === "calibrate") {
+    if (fix.pts.length >= 2) fix.pts = [];
+    fix.pts.push(pt);
+    updateFixBar();
+    if (fix.pts.length < 2) return;
+    const [p1, p2] = fix.pts;
+    const dpx = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    const L = fix.length;
+    if (!isNum(L) || L <= 0) { toast("Enter a positive reference length in metres."); fix.pts = [p1]; updateFixBar(); return; }
+    if (dpx < 5) { toast("The two points are too close — click both ends of the reference."); fix.pts = [p1]; updateFixBar(); return; }
+    submitFix(s, "calibrate", { p1, p2, length_m: L }, { lengthM: L, dpx });
+  } else {
+    fix.pts = [pt];
+    const t = usable(s) ? s.video.currentTime : clock.t;
+    submitFix(s, "ball-color", { t: Math.round(t * 1000) / 1000, x: pt[0], y: pt[1], apply_to_future: true }, {});
+  }
+}
+
+// "g = 1.63 m/s² · VERIFIED"
+function auditSummary(a) {
+  if (!a) return "";
+  const pp = a.primary_param || "";
+  const m = a.measured_params?.[pp];
+  const si = statusInfo(a);
+  const val = a.status !== "INCONCLUSIVE" && isNum(m) ? `${paramSym(pp)} = ${paramText(pp, m)} · ` : "";
+  return `${val}${si.label}`;
+}
+
+async function submitFix(s, kind, body, info) {
+  const runId = s.audit.run_id;
+  fix.busy = true;
+  updateFixBar();
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(runId)}/${kind}`, { method: "POST", body });
+    if (fix.key === s.key) cancelFix();
+    applyFixResult(s, runId, res);
+    const a = res?.audit;
+    if (kind === "calibrate") {
+      const ppm = isNum(res?.px_per_meter) ? ` → ${fmt(res.px_per_meter, 1)} px/m` : "";
+      toast(`Re-measured: ${auditSummary(a)} (manual 2-point, ${+info.lengthM.toFixed(3)} m = ${Math.round(info.dpx)} px${ppm})`,
+        a?.status === "INCONCLUSIVE" ? "info" : "ok", 7000);
+    } else {
+      const hsv = res?.hsv;
+      const sv = Array.isArray(hsv?.sampled_hsv) ? hsv.sampled_hsv.map((v) => Math.round(v)) : null;
+      const cov = isNum(hsv?.frame_coverage) ? ` · seen in ${Math.round(hsv.frame_coverage * 100)}% of frames` : "";
+      toast(`Ball colour set${sv ? ` (H ${sv[0]} S ${sv[1]} V ${sv[2]})` : ""}${hsv?.applies_to_future_runs ? " — also used for future runs" : ""}${cov} · ${auditSummary(a)}`,
+        a?.status === "INCONCLUSIVE" ? "info" : "ok", 7000);
+      refreshTrackingDefaults();
+    }
+  } catch (e) {
+    toast(`${kind === "calibrate" ? "Calibration" : "Ball colour pick"} failed: ${e.message}`, "error", 7000);
+    if (fix.key === s.key) { fix.busy = false; fix.pts = []; updateFixBar(); } // stay in the tool: retry
+  }
+}
+
+async function resetFix(key) {
+  const s = sides[key];
+  closeFixMenus();
+  if (!s.audit?.run_id) return;
+  if (fix.key === key) cancelFix();
+  const runId = s.audit.run_id;
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(runId)}/reset-tracking`, { method: "POST", body: {} });
+    applyFixResult(s, runId, res);
+    toast(`Tracking fixes cleared · ${auditSummary(res?.audit)}`, "ok", 5000);
+  } catch (e) {
+    toast(`Reset failed: ${e.message}`, "error", 7000);
+  }
+}
+
+function applyFixResult(s, runId, res) {
+  const t = clock.t;
+  const b = res?.bundle;
+  if (b && b.scenario_id) state.bundles.set(b.scenario_id, b);
+  if (b && b.scenario_id && b.scenario_id === state.scenarioId) {
+    loadBundle(b, { keepView: true });
+  } else if (res?.audit && s.audit?.run_id === runId) {
+    s.audit = res.audit;
+    s.sealed = false; // a manual fix unseals the probe
+    renderChip(s);
+    renderVerifier(s);
+    const role = res.role || sideRole(s);
+    if (state.bundle && state.bundle[role]?.run_id === runId) {
+      state.bundle[role] = res.audit;
+      renderCaptions(state.bundle);
+    }
+  }
+  seek(t);
+}
+
+// topbar chip: a custom ball colour is active for new runs
+async function refreshTrackingDefaults() {
+  const chip = $("#colorChip");
+  try {
+    const d = await api("/api/tracking-defaults");
+    const on = !!(d && typeof d === "object" && "hsv_lo" in d);
+    chip.hidden = !on;
+    if (on) chip.title = `Custom ball colour for tracking new runs · HSV lo ${JSON.stringify(d.hsv_lo)} hi ${JSON.stringify(d.hsv_hi ?? "?")}`;
+  } catch {
+    chip.hidden = true; // endpoint missing / offline: no chip
+  }
+}
+async function clearTrackingDefaults() {
+  try {
+    await api("/api/tracking-defaults", { method: "DELETE" });
+    $("#colorChip").hidden = true;
+    toast("Custom ball colour cleared — new runs use the default", "ok", 3500);
+  } catch (e) {
+    toast(`Could not clear the ball colour: ${e.message}`);
+  }
+}
+
+// ------------------------------------------------------------------ export 20 s X clip
+async function exportSocial() {
+  if (state.jobRunning) return;
+  const sc = currentScenario();
+  if (!sc) return;
+  const btn = $("#socialBtn");
+  const title = `X clip · ${sc.title}`;
+  setRunning(true);
+  btn.textContent = "Exporting…";
+  renderJob(title, { status: "running", steps: [] });
+  try {
+    const { job_id } = await api("/api/export-social", { method: "POST", body: { scenario_id: sc.id, include_mystery: true } });
+    if (!job_id) throw new ApiError(500, "backend returned no job_id");
+    const job = await pollJob(job_id, title);
+    const r = job.result;
+    if (!r?.url) throw new ApiError(500, "export finished without a clip URL");
+    const name = String(r.url).split("/").pop() || "x_clip.mp4";
+    const a = h("a", { href: r.url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    const dims = isNum(r.width) && isNum(r.height) ? ` · ${r.width}×${r.height}` : "";
+    toast(h("span", {}, `X clip ready (${isNum(r.duration_s) ? fmt(r.duration_s, 0) + " s" : "clip"}${dims}) — `,
+      h("a", { href: r.url, download: name, class: "toast-link" }, `download ${name}`)), "ok", 12000);
+    setTimeout(() => { if (!state.jobRunning) $("#jobPanel").hidden = true; }, 4000);
+  } catch (e) {
+    toast(`X clip export failed: ${e.message}`);
+    renderJob(title, e.job || { status: "error", steps: [] }, e.job ? null : e.message);
+  } finally {
+    setRunning(false);
+    btn.textContent = "Export 20 s X clip";
+  }
+}
+
 // ------------------------------------------------------------------ freeze first violation
 function freezeViolation() {
   if (state.mode === "empty") return;
@@ -1126,6 +1511,7 @@ function freezeViolation() {
 // ------------------------------------------------------------------ benchmark tab
 async function showTab(tab) {
   state.tab = tab;
+  if (tab !== "console") { cancelFix(); closeFixMenus(); }
   for (const b of document.querySelectorAll(".tab")) b.classList.toggle("active", b.dataset.tab === tab);
   $("#consoleView").hidden = tab !== "console";
   $("#benchView").hidden = tab !== "benchmark";
@@ -1273,6 +1659,25 @@ function wire() {
   $("#tglPredicted").addEventListener("click", (e) => { state.showPredicted = !state.showPredicted; e.currentTarget.classList.toggle("on", state.showPredicted); });
   $("#freezeBtn").addEventListener("click", freezeViolation);
   $("#exportBtn").addEventListener("click", exportPair);
+  $("#socialBtn").addEventListener("click", exportSocial);
+  $("#colorChipX").addEventListener("click", clearTrackingDefaults);
+  for (const s of Object.values(sides)) {
+    s.fixBtn.addEventListener("click", () => toggleFixMenu(s.key));
+    for (const b of s.fixMenu.querySelectorAll("button[data-act]")) {
+      b.addEventListener("click", () => {
+        const act = b.dataset.act;
+        if (act === "reset") resetFix(s.key);
+        else startFix(s.key, act);
+      });
+    }
+    // the overlay canvas only receives pointer events while .vwrap.picking is set (CSS)
+    s.canvas.addEventListener("click", (e) => onFixClick(s, e));
+    s.canvas.addEventListener("pointermove", (e) => onFixPointer(s, e));
+    s.canvas.addEventListener("pointerleave", () => { if (fix.key === s.key) fix.hover = null; });
+  }
+  document.addEventListener("click", (e) => {
+    if (!e.target?.closest?.(".fix-wrap")) closeFixMenus();
+  });
   $("#runBtn").addEventListener("click", runLive);
   $("#captionBtn").addEventListener("click", (e) => {
     const box = $("#captions");
@@ -1296,6 +1701,14 @@ function wire() {
   for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => showTab(t.dataset.tab));
 
   document.addEventListener("keydown", (e) => {
+    // Esc leaves the fix-tracking click mode / menu, even from the length input
+    if (e.key === "Escape" && (fix.key || Object.values(sides).some((sd) => !sd.fixMenu.hidden))) {
+      e.preventDefault();
+      cancelFix();
+      closeFixMenus();
+      if (document.activeElement?.blur && document.activeElement !== document.body) document.activeElement.blur();
+      return;
+    }
     const tag = (e.target?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1339,6 +1752,7 @@ async function init() {
   requestAnimationFrame(tick);
   if (FIXTURES) toast("Offline fixture mode (?fixtures=1) — no API calls", "info", 3500);
   loadHealth();
+  refreshTrackingDefaults();
   try {
     const list = await api("/api/scenarios");
     state.scenarios = Array.isArray(list) ? list : [];

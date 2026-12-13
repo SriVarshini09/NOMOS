@@ -102,6 +102,22 @@ def _client_backend(client) -> str:
     return getattr(client, "name", None) or config.backend_name()
 
 
+def _default_hsv():
+    """Ball colour picked in the UI for all future runs (None, None = built-in neon orange)."""
+    try:
+        from .tuning import default_hsv
+
+        return default_hsv()
+    except Exception:
+        return None, None
+
+
+def _hsv_kwargs() -> dict:
+    """Pass a picked ball colour to the tracker only when one exists (keeps the default call unchanged)."""
+    lo, hi = _default_hsv()
+    return {"hsv_lo": lo, "hsv_hi": hi} if lo and hi else {}
+
+
 def _write_audit(video: VideoResult, audit: RolloutAudit) -> None:
     _write_json(Path(video.run_dir) / "audit.json", audit)
 
@@ -211,7 +227,8 @@ def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
 
     _emit(progress, s_extract, "running", "tracking ball + fitting law")
     card, audit = _tracker().extract_card(
-        video, source, card_id=config.new_id(f"card-{scenario_id}-{key}"), scenario_id=scenario_id)
+        video, source, card_id=config.new_id(f"card-{scenario_id}-{key}"), scenario_id=scenario_id,
+        **_hsv_kwargs())
     _write_audit(video, audit)
     if card is not None:
         _save_card(card, scenario_id, key)
@@ -281,7 +298,7 @@ def _audit(video: Optional[VideoResult], composed: ComposedScript, target, calib
     try:
         audit = _tracker().audit_rollout(
             video, composed.expected_params, target.law_type, target.primary_param, calibration,
-            label=label, analysis_window_s=target.analysis_window_s)
+            label=label, analysis_window_s=target.analysis_window_s, **_hsv_kwargs())
     except Exception as exc:
         log.error("audit %s failed: %s\n%s", label, exc, traceback.format_exc(limit=3))
         errors.append(f"{label} audit failed: {exc}")
