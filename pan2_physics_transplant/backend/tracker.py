@@ -1,0 +1,939 @@
+"""Deterministic OpenCV verifier: track the neon ball, calibrate pixels -> meters, fit the law.
+
+No VLM, no guessing. Every number this module reports is measured from pixels:
+  track_ball   -> per-frame HSV blob detection (x, y, r) or None
+  calibrate    -> px_per_meter from a flagstick, a drop height, or a fixed hint
+  extract_card -> PhysicsCard (frozen law parameters) + probe RolloutAudit
+  audit_rollout-> VERIFIED / VIOLATION / INCONCLUSIVE vs expected parameters
+  attribute_fault -> CONCEPTUAL_LLM vs PERCEPTUAL_MMDIT from PAN 2's caption
+
+Scene-specific knowledge enters ONLY through CalibrationSpec (method, ref_m, hint, view).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from . import config
+from .prompt_hints import caption_regime, expected_regime
+from .scene_constants import (
+    BALL_HSV_HI,
+    BALL_HSV_LO,
+    EARTH_G,
+    MIN_DETECTION_RATIO,
+    MIN_DETECTIONS,
+    MIN_FIT_R2,
+    VERIFY_TOLERANCE_PCT,
+)
+from .schemas import CalibrationSpec, PhysicsCard, RolloutAudit, SourceSpec, VideoResult
+
+MIN_FLIGHT_FRAMES = 6
+MIN_HOP_FRAMES = 5
+MIN_ROLL_FRAMES = 8
+MIN_SLIDE_FRAMES = 8
+_FLAG_V_MIN, _FLAG_S_MAX = 215, 40
+_FLAG_MIN_H, _FLAG_MIN_ASPECT = 60, 8.0
+
+_PARAM_INFO = {  # display name, unit
+    "g_mps2": ("g", "m/s²"),
+    "decel_mps2": ("deceleration", "m/s²"),
+    "restitution_e": ("restitution e", ""),
+    "launch_speed_mps": ("launch speed", "m/s"),
+    "launch_angle_deg": ("launch angle", "°"),
+    "roll_decel_mps2": ("roll deceleration", "m/s²"),
+}
+
+# Card params by law (exact keys, CONTRACT.md)
+_CARD_KEYS = {
+    ("gravity", "side"): ["g_mps2", "restitution_e"],
+    ("strike_bounce", "side"): ["launch_speed_mps", "launch_angle_deg", "g_mps2", "restitution_e", "roll_decel_mps2"],
+    ("strike_bounce", "top"): ["restitution_e"],
+    ("friction", "top"): ["decel_mps2"],
+    ("gravity", "top"): ["g_mps2"],
+    ("friction", "side"): ["roll_decel_mps2", "decel_mps2"],
+}
+
+
+# =============================================================== tracking
+@dataclass
+class Track:
+    fps: float
+    n_frames: int
+    width: int
+    height: int
+    points: list[Optional[tuple[float, float, float]]] = field(default_factory=list)
+
+    def detected_indices(self, i0: int = 0, i1: Optional[int] = None) -> list[int]:
+        i1 = len(self.points) if i1 is None else min(i1, len(self.points))
+        return [i for i in range(max(0, i0), i1) if self.points[i] is not None]
+
+    def detection_ratio(self, i0: int = 0, i1: Optional[int] = None) -> float:
+        i1 = self.n_frames if i1 is None else min(i1, self.n_frames)
+        n = i1 - max(0, i0)
+        return len(self.detected_indices(i0, i1)) / n if n > 0 else 0.0
+
+    def median_radius(self) -> float:
+        rs = [p[2] for p in self.points if p is not None]
+        return float(np.median(rs)) if rs else 0.0
+
+
+def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float, kernel: np.ndarray,
+                 prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, lo, hi)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    min_area = math.pi * min_r * min_r * 0.5
+    cands = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        per = cv2.arcLength(c, True)
+        if per <= 0:
+            continue
+        circ = 4.0 * math.pi * area / (per * per)
+        (_, _), rad = cv2.minEnclosingCircle(c)
+        fill = area / (math.pi * rad * rad) if rad > 0 else 0.0
+        if circ < 0.5 or fill < 0.4:
+            continue
+        m = cv2.moments(c)
+        if m["m00"] <= 0:
+            continue
+        cands.append((m["m10"] / m["m00"], m["m01"] / m["m00"], float(rad), area))
+    if not cands:
+        return None
+    if prev is not None and len(cands) > 1:
+        amax = max(c[3] for c in cands)
+        big = [c for c in cands if c[3] >= 0.25 * amax]
+        best = min(big, key=lambda c: math.hypot(c[0] - prev[0], c[1] - prev[1]))
+    else:
+        best = max(cands, key=lambda c: c[3])
+    return (float(best[0]), float(best[1]), float(best[2]))
+
+
+def track_ball(video_path: str, hsv_lo=BALL_HSV_LO, hsv_hi=BALL_HSV_HI, min_radius_px: float = 4.0) -> Track:
+    """Per-frame neon-ball detection. points[i] = (x_px, y_px, radius_px) or None."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return Track(fps=24.0, n_frames=0, width=0, height=0, points=[])
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
+    lo = np.array(hsv_lo, dtype=np.uint8)
+    hi = np.array(hsv_hi, dtype=np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    points: list[Optional[tuple[float, float, float]]] = []
+    prev = None
+    w = h = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        h, w = frame.shape[:2]
+        p = _detect_ball(frame, lo, hi, min_radius_px, kernel, prev)
+        points.append(p)
+        if p is not None:
+            prev = p
+    cap.release()
+    return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points)
+
+
+def _read_first_frame(video_path: str) -> Optional[np.ndarray]:
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        ok, frame = cap.read()
+        return frame if ok else None
+    finally:
+        cap.release()
+
+
+# =============================================================== helpers
+def _fit(t, y, deg: int) -> tuple[np.ndarray, float]:
+    t = np.asarray(t, dtype=float)
+    y = np.asarray(y, dtype=float)
+    c = np.polyfit(t, y, deg)
+    pred = np.polyval(c, t)
+    ss_res = float(np.sum((y - pred) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-9 else 0.0
+    return c, r2
+
+
+def _intersect(c_a: np.ndarray, c_b: np.ndarray, t_lo: float, t_hi: float, t_guess: float) -> Optional[float]:
+    """Time where two fitted polynomials meet inside [t_lo, t_hi] (closest to t_guess)."""
+    d = np.polysub(c_a, c_b)
+    d = np.trim_zeros(d, "f") if np.any(d) else d
+    if len(d) < 2:
+        return None
+    roots = [r.real for r in np.roots(d) if abs(r.imag) < 1e-9 and t_lo <= r.real <= t_hi]
+    if not roots:
+        return None
+    return min(roots, key=lambda r: abs(r - t_guess))
+
+
+def _window_indices(track: Track, window: Optional[tuple[float, float]]) -> tuple[int, int]:
+    if not window:
+        return 0, track.n_frames
+    i0 = max(0, int(math.floor(window[0] * track.fps)))
+    i1 = min(track.n_frames, int(math.ceil(window[1] * track.fps)) + 1)
+    return i0, max(i0, i1)
+
+
+def _windowed(track: Track, i0: int, i1: int) -> Track:
+    pts = [p if i0 <= i < i1 else None for i, p in enumerate(track.points)]
+    return Track(fps=track.fps, n_frames=track.n_frames, width=track.width, height=track.height, points=pts)
+
+
+class _Seg:
+    """Pixel-space segmentation of one clip (no meters yet)."""
+
+    def __init__(self, track: Track):
+        self.track = track
+        self.fps = track.fps
+        idx = track.detected_indices()
+        self.F = np.array(idx, dtype=int)
+        self.t = self.F / self.fps if len(idx) else np.zeros(0)
+        self.P = np.array([[track.points[i][0], track.points[i][1]] for i in idx], dtype=float).reshape(-1, 2)
+        self.r = track.median_radius()
+        self.reason = ""
+        self.rest: Optional[np.ndarray] = None
+        self.n_rest = 0
+        self.sigma = 0.3
+        self.tol = 1.0
+        self.k_start: Optional[int] = None
+        self.k0: Optional[int] = None  # first flight / moving sample (index into F)
+        self.launch: Optional[dict] = None
+        self.t_c: Optional[float] = None  # contact time (ground / rail)
+        self.y_c: Optional[float] = None  # ball-center y at contact
+
+
+def _motion_start(seg: _Seg) -> None:
+    P, n = seg.P, len(seg.P)
+    thr = max(2.0, 0.3 * seg.r)
+
+    def first_move(rest):
+        d = np.hypot(P[:, 0] - rest[0], P[:, 1] - rest[1])
+        for k in range(n - 2):
+            if d[k] > thr and d[k + 1] > thr and d[k + 2] > thr:
+                return k, d
+        return None, d
+
+    if n < 3:
+        seg.reason = "too few detections"
+        return
+    k, d = first_move(P[0])
+    if k is None:
+        seg.reason = "ball never moves"
+        seg.rest, seg.n_rest = np.median(P, axis=0), n
+        return
+    if k > 0:
+        rest = np.median(P[:k], axis=0)
+        k2, d2 = first_move(rest)
+        if k2 is not None and k2 > 0:
+            k, d = k2, d2
+            seg.rest = rest
+        else:
+            seg.rest = np.median(P[:k], axis=0)
+            d = np.hypot(P[:, 0] - seg.rest[0], P[:, 1] - seg.rest[1])
+        seg.n_rest = k
+        if k >= 3:
+            dev = P[:k] - seg.rest
+            seg.sigma = float(max(0.05, np.sqrt(np.mean(np.sum(dev ** 2, axis=1)) / 2.0)))
+    seg.tol = max(1.0, 3.0 * seg.sigma)
+    seg.k_start = k
+    seg.k0 = k
+    if k > 0 and d[k - 1] > max(0.5 * thr, 3.0 * seg.sigma):
+        seg.k0 = k - 1  # that frame is already in flight
+
+
+def _stop_index(P: np.ndarray, k_from: int, tol_stop: float) -> int:
+    """Last index of the moving part: first k after which the ball stays put (or the last sample)."""
+    n = len(P)
+    if n - k_from < 4:
+        return n - 1
+    p_end = np.median(P[-3:], axis=0)
+    if math.hypot(*(P[-1] - P[-4])) > tol_stop:
+        return n - 1
+    d = np.hypot(P[:, 0] - p_end[0], P[:, 1] - p_end[1])
+    for k in range(k_from, n):
+        if np.all(d[k:] <= tol_stop):
+            return k
+    return n - 1
+
+
+# =============================================================== side view
+def _find_contact(Y: np.ndarray, F: np.ndarray, k_from: int, tol: float, min_descent: float) -> Optional[int]:
+    """First sample after k_from where the ball was descending into it and then stops descending / rebounds."""
+    for k in range(k_from + 1, len(Y)):
+        vin = (Y[k] - Y[k - 1]) / max(1, F[k] - F[k - 1])
+        if vin <= tol:
+            continue
+        if Y[k] - Y[k_from:k + 1].min() < min_descent:
+            continue
+        nxt = Y[k + 1:k + 3]
+        if len(nxt) == 0:
+            return None  # clip ends while still descending
+        if np.all(nxt <= Y[k] + tol):
+            return k
+    return None
+
+
+def _segment_side(track: Track) -> _Seg:
+    seg = _Seg(track)
+    seg.contacts: list[int] = []
+    seg.c1 = seg.c2 = None
+    seg.flight = np.zeros(0, dtype=int)
+    seg.hop = np.zeros(0, dtype=int)
+    seg.pre_fit = seg.hop_fit = seg.x_fit = None
+    seg.pre_r2 = seg.hop_r2 = seg.x_r2 = 0.0
+    seg.t_c = seg.y_c = None
+    _motion_start(seg)
+    if seg.k0 is None:
+        return seg
+    F, t, Y, X = seg.F, seg.t, seg.P[:, 1], seg.P[:, 0]
+    min_desc = max(3.0, seg.r)
+    seg.c1 = _find_contact(Y, F, seg.k_start, seg.tol, min_desc)
+    end = seg.c1 if seg.c1 is not None else len(F)
+    seg.flight = np.arange(seg.k0, end)
+    if len(seg.flight) < MIN_FLIGHT_FRAMES:
+        seg.reason = f"not enough flight frames ({len(seg.flight)} < {MIN_FLIGHT_FRAMES})"
+        return seg
+    fl = seg.flight
+    seg.pre_fit, seg.pre_r2 = _fit(t[fl], Y[fl], 2)
+    seg.x_fit, seg.x_r2 = _fit(t[fl], X[fl], 1)
+    vx = float(seg.x_fit[0])
+
+    # ---- launch time + state
+    t0 = float(t[seg.k0])
+    tL = t0
+    if seg.rest is not None and seg.n_rest > 0:
+        lo_t = t0 - 3.0 / seg.fps
+        cand = None
+        if abs(vx) > 0.5 * seg.fps:  # horizontal motion: x(t) crosses the rest x
+            cand = (seg.rest[0] - seg.x_fit[1]) / vx
+        else:
+            c = seg.pre_fit.copy()
+            c[-1] -= seg.rest[1]
+            roots = [r.real for r in np.roots(c) if abs(r.imag) < 1e-9 and lo_t <= r.real <= t0 + 0.5 / seg.fps]
+            if roots:
+                cand = max(roots)
+            elif seg.pre_fit[0] != 0:
+                cand = -seg.pre_fit[1] / (2 * seg.pre_fit[0])  # vertex (released from rest)
+        if cand is not None and lo_t <= cand <= t0 + 0.5 / seg.fps:
+            tL = float(cand)
+    seg.launch = dict(
+        t=tL, x=float(np.polyval(seg.x_fit, tL)), y=float(np.polyval(seg.pre_fit, tL)),
+        vx=vx, vy=float(2 * seg.pre_fit[0] * tL + seg.pre_fit[1]))
+
+    if seg.c1 is None:
+        return seg
+    c1 = seg.c1
+    # ---- later contacts
+    seg.contacts = [c1]
+    k = c1
+    while True:
+        nk = _find_contact(Y, F, k, seg.tol, min_desc)
+        if nk is None:
+            break
+        seg.contacts.append(nk)
+        k = nk
+    seg.c2 = seg.contacts[1] if len(seg.contacts) > 1 else None
+    if seg.c2 is not None:
+        hop = list(range(c1 + 1, seg.c2))
+    else:
+        hop = []
+        for j in range(c1 + 1, len(Y)):
+            airborne = Y[j] < Y[c1] - seg.tol
+            if airborne or (j == c1 + 1):
+                if airborne:
+                    hop.append(j)
+                continue
+            break
+    seg.hop = np.array(hop, dtype=int)
+    if len(seg.hop) >= MIN_HOP_FRAMES:
+        seg.hop_fit, seg.hop_r2 = _fit(t[seg.hop], Y[seg.hop], 2)
+    # ---- contact time / contact height (ball center at ground contact)
+    t_last, t_c1 = float(t[fl[-1]]), float(t[c1])
+    if seg.hop_fit is not None:
+        t_first_hop = float(t[seg.hop[0]])
+        tc = _intersect(seg.pre_fit, seg.hop_fit, t_last - 0.5 / seg.fps, t_first_hop + 0.5 / seg.fps, t_c1)
+        if tc is not None:
+            yc = float(np.polyval(seg.pre_fit, tc))
+            if yc >= Y[c1] - 2 * seg.tol:
+                seg.t_c, seg.y_c = tc, yc
+    if seg.y_c is None:
+        post = Y[c1 + 1:c1 + 4]
+        if len(post) >= 2 and np.all(np.abs(post - Y[c1]) <= seg.tol):
+            seg.y_c = float(np.median(np.concatenate([[Y[c1]], post])))  # stopped dead on the ground
+        else:
+            seg.y_c = float(Y[c1])
+        c = seg.pre_fit.copy()
+        c[-1] -= seg.y_c
+        roots = [r.real for r in np.roots(c) if abs(r.imag) < 1e-9 and t_last <= r.real <= t_c1 + 1.0 / seg.fps]
+        seg.t_c = float(min(roots)) if roots else t_c1
+    return seg
+
+
+def _side_params(seg: _Seg, ppm: float, law_type: str, m: "_Measurement") -> None:
+    if seg.pre_fit is None:
+        m.fail("g_mps2", seg.reason or "no flight segment")
+        return
+    n_fl = len(seg.flight)
+    m.n_used = n_fl
+    g_px = 2.0 * float(seg.pre_fit[0])
+    m.put("g_mps2", g_px / ppm, seg.pre_r2)
+    L = seg.launch
+    speed = math.hypot(L["vx"], L["vy"]) / ppm
+    angle = math.degrees(math.atan2(-L["vy"], abs(L["vx"])))
+    r2_launch = min(seg.pre_r2, seg.x_r2) if abs(L["vx"]) > 0.5 * seg.fps else seg.pre_r2
+    m.put("launch_speed_mps", speed, r2_launch)
+    m.put("launch_angle_deg", angle, r2_launch)
+
+    # ---- restitution
+    if seg.c1 is None:
+        m.fail("restitution_e", "no ground contact visible")
+    else:
+        h_before = (seg.y_c - seg.rest[1]) if seg.rest is not None else 0.0
+        use_heights = law_type == "gravity" and seg.rest is not None and h_before > max(10.0, 2 * seg.r)
+        if seg.hop_fit is None:
+            m.fail("restitution_e", f"rebound hop too short ({len(seg.hop)} < {MIN_HOP_FRAMES} frames)")
+        elif use_heights:
+            a = float(seg.hop_fit[0])
+            t_lo, t_hi = float(seg.t[seg.hop[0]]), float(seg.t[seg.hop[-1]])
+            tv = -seg.hop_fit[1] / (2 * a) if a > 0 else None
+            if tv is not None and t_lo - 1.0 / seg.fps <= tv <= t_hi + 1.0 / seg.fps:
+                y_apex = float(np.polyval(seg.hop_fit, tv))
+            else:
+                y_apex = float(seg.P[seg.hop, 1].min())
+            h_after = max(0.0, seg.y_c - y_apex)
+            m.put("restitution_e", math.sqrt(h_after / h_before), min(seg.pre_r2, seg.hop_r2))
+        else:
+            vb = float(np.polyval(np.polyder(seg.pre_fit), seg.t_c))
+            va = float(np.polyval(np.polyder(seg.hop_fit), seg.t_c))
+            if vb > 0:
+                m.put("restitution_e", abs(va) / vb, min(seg.pre_r2, seg.hop_r2))
+            else:
+                m.fail("restitution_e", "ball not descending at contact")
+
+    # ---- final roll
+    if seg.c1 is not None and abs(L["vx"]) > 0.5 * seg.fps:
+        Y, X = seg.P[:, 1], seg.P[:, 0]
+        last = seg.contacts[-1]
+        tol_g = max(2.0, 0.3 * seg.r)
+        run = []
+        for j in range(len(Y) - 1, last, -1):
+            if abs(Y[j] - seg.y_c) <= tol_g:
+                run.append(j)
+            else:
+                break
+        run = sorted(run)[3:]  # skip sub-threshold micro-hops right after the last bounce
+        if len(run) >= MIN_ROLL_FRAMES:
+            k_end = _stop_index(seg.P, run[0], max(1.5, 0.15 * seg.r))
+            run = [j for j in run if j <= k_end]
+        if len(run) >= MIN_ROLL_FRAMES:
+            c, r2 = _fit(seg.t[run], X[run], 2)
+            sgn = 1.0 if X[run[-1]] >= X[run[0]] else -1.0
+            decel = -2.0 * float(c[0]) * sgn / ppm
+            if r2 >= MIN_FIT_R2 and decel > 0:
+                m.put("roll_decel_mps2", decel, r2)
+            else:
+                m.fail("roll_decel_mps2", "roll fit poor")
+        else:
+            m.fail("roll_decel_mps2", f"rolling segment too short ({len(run)} < {MIN_ROLL_FRAMES})")
+
+
+def _expected_side(seg: _Seg, ppm: float, g_mps2: float, track: Track) -> list[list[float]]:
+    if seg.launch is None:
+        return []
+    L = seg.launch
+    gpx = g_mps2 * ppm
+    if seg.y_c is not None:
+        y_ground = seg.y_c
+    elif seg.rest is not None and abs(L["vx"]) > 0.5 * seg.fps:
+        y_ground = float(seg.rest[1])
+    else:
+        y_ground = float(track.height)
+    out = [[round(L["t"], 4), round(L["x"], 2), round(L["y"], 2)]]
+    i0 = int(math.floor(L["t"] * track.fps)) + 1
+    for i in range(i0, track.n_frames):
+        tau = i / track.fps - L["t"]
+        x = L["x"] + L["vx"] * tau
+        y = L["y"] + L["vy"] * tau + 0.5 * gpx * tau * tau
+        if y >= y_ground and (L["vy"] + gpx * tau) > 0:
+            # landing point (exact time) and stop: the expected law says nothing about the bounce surface
+            a, b, c = 0.5 * gpx, L["vy"], L["y"] - y_ground
+            disc = b * b - 4 * a * c
+            if a > 0 and disc >= 0:
+                tl = (-b + math.sqrt(disc)) / (2 * a)
+                out.append([round(L["t"] + tl, 4), round(L["x"] + L["vx"] * tl, 2), round(y_ground, 2)])
+            break
+        if x < -0.25 * track.width or x > 1.25 * track.width or y < -0.5 * track.height:
+            break
+        out.append([round(i / track.fps, 4), round(x, 2), round(y, 2)])
+    return out
+
+
+# =============================================================== top view
+def _segment_top(track: Track) -> _Seg:
+    seg = _Seg(track)
+    seg.segments: list[tuple[int, int]] = []
+    seg.bounce = None
+    seg.k_end = None
+    _motion_start(seg)
+    if seg.k0 is None:
+        return seg
+    P, t = seg.P, seg.t
+    seg.k_end = _stop_index(P, seg.k0, max(1.5, 0.15 * seg.r))
+    k0, k1 = seg.k0, seg.k_end
+    # ---- sharp direction changes split the motion into straight segments
+    splits = []
+    run: list[tuple[int, float]] = []
+    for k in range(k0 + 3, k1 - 2):
+        d1, d2 = P[k] - P[k - 3], P[k + 3] - P[k]
+        n1, n2 = np.hypot(*d1), np.hypot(*d2)
+        ang = 0.0
+        if n1 > 3 and n2 > 3:
+            ang = math.degrees(math.acos(max(-1.0, min(1.0, float(d1 @ d2) / (n1 * n2)))))
+        if ang > 25:
+            run.append((k, ang))
+        elif run:
+            splits.append(max(run, key=lambda a: a[1])[0])
+            run = []
+    if run:
+        splits.append(max(run, key=lambda a: a[1])[0])
+    bounds = [k0] + splits + [k1]
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        a2 = a if a == k0 else a + 2
+        b2 = b if b == k1 else b - 2
+        if b2 - a2 + 1 >= 3:
+            seg.segments.append((a2, b2))
+    # ---- rail bounce: y local minimum with vy flip (moving up, then down)
+    Y = P[:, 1]
+    for s in splits:
+        lo, hi = max(k0, s - 2), min(k1, s + 2)
+        kb = lo + int(np.argmin(Y[lo:hi + 1]))
+        if kb - 2 >= k0 and kb + 2 <= len(Y) - 1 and Y[kb - 2] - Y[kb] > 2 * seg.tol and Y[kb + 2] - Y[kb] > 2 * seg.tol:
+            seg.bounce = kb
+            seg.bounce_split = s
+            break
+    # ---- launch state from the first straight segment
+    if seg.segments:
+        a, b = seg.segments[0]
+        ks = np.arange(a, b + 1)
+        pts = P[ks]
+        u = _principal_dir(pts)
+        origin = seg.rest if seg.rest is not None else pts[0]
+        s = (pts - origin) @ u
+        deg = 2 if len(ks) >= 5 else 1
+        c, _ = _fit(t[ks], s, deg)
+        if deg == 1:
+            c = np.array([0.0, c[0], c[1]])
+        tL = float(t[ks[0]])
+        if seg.rest is not None and seg.n_rest > 0:
+            r = _intersect(c, np.zeros(1), tL - 3.0 / seg.fps, tL + 0.5 / seg.fps, tL)
+            if r is not None:
+                tL = r
+        v0 = float(2 * c[0] * tL + c[1])
+        p0 = origin + u * float(np.polyval(c, tL))
+        seg.launch = dict(t=tL, x=float(p0[0]), y=float(p0[1]), vx=float(u[0] * v0), vy=float(u[1] * v0))
+    return seg
+
+
+def _principal_dir(pts: np.ndarray) -> np.ndarray:
+    cen = pts - pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(cen, full_matrices=False)
+    u = vt[0]
+    if float((pts[-1] - pts[0]) @ u) < 0:
+        u = -u
+    return u
+
+
+def _top_params(seg: _Seg, ppm: float, m: "_Measurement") -> None:
+    if seg.k0 is None:
+        m.fail("decel_mps2", seg.reason or "no motion")
+        m.fail("restitution_e", seg.reason or "no motion")
+        return
+    P, t = seg.P, seg.t
+    # ---- friction: pre-bounce straight segment (or the longest one)
+    segs = seg.segments
+    chosen = None
+    if segs:
+        chosen = segs[0] if (segs[0][1] - segs[0][0] + 1) >= MIN_SLIDE_FRAMES else max(segs, key=lambda s: s[1] - s[0])
+    if chosen is None or chosen[1] - chosen[0] + 1 < MIN_FLIGHT_FRAMES:
+        n = 0 if chosen is None else chosen[1] - chosen[0] + 1
+        m.fail("decel_mps2", f"not enough sliding frames ({n} < {MIN_FLIGHT_FRAMES})")
+    else:
+        ks = np.arange(chosen[0], chosen[1] + 1)
+        pts = P[ks]
+        u = _principal_dir(pts)
+        s = (pts - pts[0]) @ u
+        c, r2 = _fit(t[ks], s, 2)
+        m.put("decel_mps2", -2.0 * float(c[0]) / ppm, r2)
+        m.n_used = len(ks)
+    # ---- rail bounce restitution
+    if seg.bounce is None:
+        m.fail("restitution_e", "no rail bounce (vy sign flip) visible")
+        return
+    kb = seg.bounce
+    Y = P[:, 1]
+    k0, k1 = seg.k0, seg.k_end
+
+    def side(rng):
+        return [k for k in rng if k0 <= k <= k1]
+
+    pre = side(range(kb - 13, kb - 1))  # excludes kb-1 and kb
+    post = side(range(kb + 2, kb + 14))
+    if len(pre) < 5:
+        pre = side(range(kb - 12, kb))
+    if len(post) < 5:
+        post = side(range(kb + 1, kb + 13))
+    if len(pre) < 5 or len(post) < 5:
+        m.fail("restitution_e", f"too few frames around the rail bounce ({len(pre)}/{len(post)})")
+        return
+    cb, r2b = _fit(t[pre], Y[pre], 2)
+    ca, r2a = _fit(t[post], Y[post], 2)
+    tc = _intersect(cb, ca, float(t[pre[-1]]), float(t[post[0]]), float(t[kb]))
+    if tc is None:
+        tc = float(t[kb])
+    vb = float(np.polyval(np.polyder(cb), tc))
+    va = float(np.polyval(np.polyder(ca), tc))
+    if vb >= 0 or va <= 0:
+        m.fail("restitution_e", "no clean vy reversal at the rail")
+        return
+    m.put("restitution_e", abs(va) / abs(vb), min(r2b, r2a))
+    seg.t_c, seg.y_c = tc, float(np.polyval(cb, tc))
+    m.extra["rail_frames"] = (len(pre), len(post))
+
+
+def _expected_top(seg: _Seg, ppm: float, decel_mps2: float, e: float, track: Track) -> list[list[float]]:
+    if seg.launch is None:
+        return []
+    L = seg.launch
+    a = max(0.0, decel_mps2 * ppm)
+    x, y, vx, vy = L["x"], L["y"], L["vx"], L["vy"]
+    y_line = seg.y_c if getattr(seg, "bounce", None) is not None else None
+    out = [[round(L["t"], 4), round(x, 2), round(y, 2)]]
+    i0 = int(math.floor(L["t"] * track.fps)) + 1
+    t_cur = L["t"]
+    sub = 20
+    for i in range(i0, track.n_frames):
+        t_target = i / track.fps
+        dt = (t_target - t_cur) / sub
+        for _ in range(sub):
+            sp = math.hypot(vx, vy)
+            if sp > 0:
+                ns = max(0.0, sp - a * dt)
+                avg = 0.5 * (sp + ns)
+                x += vx / sp * avg * dt
+                y += vy / sp * avg * dt
+                vx, vy = vx / sp * ns, vy / sp * ns
+                if y_line is not None and vy < 0 and y < y_line:
+                    y = y_line + (y_line - y) * e
+                    vy = -e * vy
+        t_cur = t_target
+        if x < -0.25 * track.width or x > 1.25 * track.width or y < -0.25 * track.height or y > 1.25 * track.height:
+            break
+        out.append([round(t_target, 4), round(x, 2), round(y, 2)])
+    return out
+
+
+# =============================================================== calibration
+def _flagstick_ppm(frame: Optional[np.ndarray], ref_m: Optional[float]) -> tuple[Optional[float], str]:
+    if frame is None:
+        return None, "could not read frame 0"
+    if not ref_m or ref_m <= 0:
+        return None, "flagstick calibration needs ref_m"
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 2] > _FLAG_V_MIN) & (hsv[:, :, 1] < _FLAG_S_MAX)).astype(np.uint8) * 255
+    vert = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 25))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, vert)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = 0
+    for c in contours:
+        x, y, w, h = cv2.boundingRect(c)
+        if h < _FLAG_MIN_H:
+            continue
+        sub = mask[y:y + h, x:x + w]
+        mean_w = float(np.count_nonzero(sub)) / h
+        if h / max(mean_w, 1.0) < _FLAG_MIN_ASPECT:
+            continue
+        best = max(best, h)
+    if best <= 0:
+        return None, "flagstick not found"
+    return best / ref_m, "flagstick"
+
+
+def _calibrate(video_path: str, track: Track, spec: CalibrationSpec, seg: Optional[_Seg] = None
+               ) -> tuple[Optional[float], str]:
+    hint = spec.px_per_meter_hint if (spec.px_per_meter_hint and spec.px_per_meter_hint > 0) else None
+    if spec.method == "fixed":
+        return (hint, "fixed") if hint else (None, "fixed calibration without px_per_meter_hint")
+    if spec.method == "flagstick":
+        ppm, why = _flagstick_ppm(_read_first_frame(video_path), spec.ref_m)
+    elif spec.method == "drop_height":
+        ppm, why = _drop_height_ppm(seg if seg is not None else _segment_side(track), spec.ref_m)
+    else:
+        ppm, why = None, f"unknown calibration method {spec.method!r}"
+    if ppm is not None:
+        return ppm, spec.method
+    if spec.allow_hint_fallback and hint:
+        return hint, f"fixed (fallback: {why})"
+    return None, why
+
+
+def _drop_height_ppm(seg: _Seg, ref_m: Optional[float]) -> tuple[Optional[float], str]:
+    if not ref_m or ref_m <= 0:
+        return None, "drop_height calibration needs ref_m"
+    if seg.rest is None or seg.n_rest < 3:
+        return None, f"drop not found (needs >= 3 stationary frames before release, got {seg.n_rest})"
+    if getattr(seg, "c1", None) is None or seg.y_c is None:
+        return None, "drop not found (no clear ground contact)"
+    h = seg.y_c - float(seg.rest[1])
+    if h < 10:
+        return None, f"drop height too small ({h:.1f} px)"
+    return h / ref_m, "drop_height"
+
+
+def calibrate(video_path: str, track: Track, spec: CalibrationSpec) -> tuple[Optional[float], str]:
+    """(px_per_meter, method_used) or (None, failure reason)."""
+    seg = _segment_side(track) if spec.method == "drop_height" else None
+    return _calibrate(video_path, track, spec, seg)
+
+
+# =============================================================== measurement
+class _Measurement:
+    def __init__(self):
+        self.params: dict[str, float] = {}
+        self.r2: dict[str, float] = {}
+        self.reasons: dict[str, str] = {}
+        self.ppm: Optional[float] = None
+        self.method = ""
+        self.calib_reason = ""
+        self.seg: Optional[_Seg] = None
+        self.n_used = 0
+        self.extra: dict = {}
+
+    def put(self, key: str, value: float, r2: float) -> None:
+        if value is None or not math.isfinite(value):
+            self.fail(key, "non-finite fit")
+            return
+        self.params[key] = float(value)
+        self.r2[key] = float(r2)
+
+    def fail(self, key: str, why: str) -> None:
+        self.reasons.setdefault(key, why)
+
+
+def _measure(video_path: str, track: Track, cal: CalibrationSpec, law_type: str) -> _Measurement:
+    m = _Measurement()
+    seg = _segment_top(track) if cal.view == "top" else _segment_side(track)
+    m.seg = seg
+    ppm, how = _calibrate(video_path, track, cal, seg if cal.view != "top" else None)
+    if ppm is None:
+        m.calib_reason = how
+        return m
+    m.ppm, m.method = float(ppm), how
+    if cal.view == "top":
+        _top_params(seg, ppm, m)
+    else:
+        _side_params(seg, ppm, law_type, m)
+    return m
+
+
+# =============================================================== attribution
+def _regime_law(law_type: str, primary_param: str) -> str:
+    if primary_param in ("decel_mps2", "roll_decel_mps2"):
+        return "friction"
+    if primary_param == "g_mps2":
+        return "gravity"
+    return law_type
+
+
+def attribute_fault(caption: str, law_type: str, primary_param: str, expected: dict, measured: dict,
+                    rewrite_status: str = "ok") -> str:
+    """CONCEPTUAL_LLM if PAN 2's plan (caption) did not imply the expected regime, else PERCEPTUAL_MMDIT.
+
+    With rewrite_status == 'fallback_raw' the caption is the raw prompt; the rule is unchanged.
+    """
+    if primary_param not in (expected or {}):
+        return "NONE"
+    law = _regime_law(law_type, primary_param)
+    want = expected_regime(float(expected[primary_param]), law)
+    got = caption_regime(caption or "", law)
+    return "PERCEPTUAL_MMDIT" if got == want else "CONCEPTUAL_LLM"
+
+
+# =============================================================== audits
+def _fmt(key: str, v: float) -> str:
+    name, unit = _PARAM_INFO.get(key, (key, ""))
+    num = f"{v:.3g}" if abs(v) < 100 else f"{v:.0f}"
+    return f"{num} {unit}".strip()
+
+
+def _audit(video: VideoResult, track: Track, m: Optional[_Measurement], expected: dict, law_type: str,
+           primary: str, cal: CalibrationSpec, label: str, window: Optional[tuple[float, float]],
+           tolerance_pct: float, keys: list[str]) -> RolloutAudit:
+    i0, i1 = _window_indices(track, window)
+    ratio = track.detection_ratio(i0, i1) if track.n_frames else 0.0
+    n_det = len(track.detected_indices(i0, i1))
+    fps = track.fps or video.fps
+    tracked = [[round(i / fps, 4), round(p[0], 2), round(p[1], 2)]
+               for i, p in enumerate(track.points) if p is not None]
+    base = dict(
+        run_id=video.run_id, label=label or video.label, backend=video.backend, seed=video.seed,
+        clip_url=config.run_url(video.run_id, "output.mp4"),
+        last_frame_url=config.run_url(video.run_id, "last_frame.png"),
+        prompt=video.prompt, llm_caption=video.caption, rewrite_status=video.rewrite_status,
+        law_type=law_type, primary_param=primary,
+        expected_params={k: float(v) for k, v in (expected or {}).items()},
+        detection_ratio=round(ratio, 4), fps=fps, n_frames=track.n_frames,
+        width=track.width or video.width, height=track.height or video.height,
+        tracked_xy=tracked, created_at=config.now_iso())
+
+    def inconclusive(why: str, measured: Optional[dict] = None, r2=None, ppm=None, method="") -> RolloutAudit:
+        return RolloutAudit(**base, measured_params=measured or {}, physics_error_pct=None, status="INCONCLUSIVE",
+                            fault_source="TRACKING", violation_reason=f"Inconclusive (tracking): {why}",
+                            fit_r2=r2, px_per_meter=ppm, calibration_method=method)
+
+    if track.n_frames == 0:
+        return inconclusive("could not read video")
+    if n_det < MIN_DETECTIONS:
+        return inconclusive(f"ball detected in {n_det} frames (< {MIN_DETECTIONS})")
+    if ratio < MIN_DETECTION_RATIO:
+        return inconclusive(f"detection ratio {ratio:.2f} < {MIN_DETECTION_RATIO:.2f}")
+    if m is None or m.ppm is None:
+        return inconclusive(f"calibration failed — {m.calib_reason if m else 'n/a'}")
+    measured = {k: round(m.params[k], 4) for k in keys if k in m.params}
+    if primary in m.params and primary not in measured:
+        measured[primary] = round(m.params[primary], 4)
+    ppm = round(m.ppm, 3)
+    if primary not in m.params:
+        return inconclusive(m.reasons.get(primary, f"{primary} not measurable"), measured, None, ppm, m.method)
+    r2 = round(m.r2[primary], 5)
+    if r2 < MIN_FIT_R2:
+        return inconclusive(f"fit R² {r2:.3f} < {MIN_FIT_R2}", measured, r2, ppm, m.method)
+
+    value = m.params[primary]
+    seg = m.seg
+    # ---- expected path (drawn by the UI for every conclusive audit)
+    if cal.view == "top":
+        dec = expected.get("decel_mps2", m.params.get("decel_mps2", 0.0)) if expected else m.params.get("decel_mps2", 0.0)
+        e = (expected or {}).get("restitution_e", m.params.get("restitution_e", 1.0))
+        exp_xy = _expected_top(seg, m.ppm, float(dec), float(e), track)
+    else:
+        g = (expected or {}).get("g_mps2", m.params.get("g_mps2", EARTH_G))
+        exp_xy = _expected_side(seg, m.ppm, float(g), track)
+
+    out = dict(base, measured_params=measured, fit_r2=r2, px_per_meter=ppm, calibration_method=m.method,
+               expected_xy=exp_xy)
+    if not expected or primary not in expected or not expected[primary]:
+        name = _PARAM_INFO.get(primary, (primary, ""))[0]
+        return RolloutAudit(**out, status="VERIFIED", fault_source="NONE", physics_error_pct=None,
+                            violation_reason=f"Measured {name} = {_fmt(primary, value)} (no reference value to score against)")
+    exp_v = float(expected[primary])
+    signed = (value - exp_v) / abs(exp_v) * 100.0
+    err = abs(signed)
+    name = _PARAM_INFO.get(primary, (primary, ""))[0]
+    if err <= tolerance_pct:
+        return RolloutAudit(**out, status="VERIFIED", fault_source="NONE", physics_error_pct=round(err, 2),
+                            violation_reason="")
+
+    fault = attribute_fault(video.caption, law_type, primary, expected, measured, video.rewrite_status)
+    drift = False
+    if primary == "g_mps2" and value > 0 and exp_v > 0:
+        drift = abs(math.log(value / EARTH_G)) < abs(math.log(value / exp_v))
+    # ---- first violation frame
+    fv_frame = fv_s = None
+    if exp_xy:
+        thr = max(3.0 * track.median_radius(), 0.15 * m.ppm)
+        t_launch = exp_xy[0][0]
+        for tt, ex, ey in exp_xy[1:]:
+            i = int(round(tt * fps))
+            if abs(i / fps - tt) > 1e-3 or i <= t_launch * fps or i >= len(track.points):
+                continue
+            p = track.points[i]
+            if p is None:
+                continue
+            if math.hypot(p[0] - ex, p[1] - ey) > thr:
+                fv_frame, fv_s = i, round(i / fps, 3)
+                break
+    reason = (f"Measured {name} = {_fmt(primary, value)} vs expected {_fmt(primary, exp_v)} ({signed:+.0f}%)")
+    if drift:
+        reason += " — Earth-prior drift"
+    if fv_s is not None:
+        reason += f"{'' if drift else ' —'} from t={fv_s:.2f} s"
+    law = _regime_law(law_type, primary)
+    cap_reg = caption_regime(video.caption or "", law)
+    want_reg = expected_regime(exp_v, law)
+    src = "PAN 2 rewrite fell back to the raw prompt; " if video.rewrite_status == "fallback_raw" else ""
+    if fault == "PERCEPTUAL_MMDIT":
+        reason += f". {src}Caption implies the expected '{want_reg}' regime — the renderer did not follow the plan (PERCEPTUAL_MMDIT)."
+    else:
+        reason += (f". {src}Caption implies '{cap_reg}' instead of the expected '{want_reg}' regime — "
+                   f"the plan was wrong (CONCEPTUAL_LLM).")
+    return RolloutAudit(**out, status="VIOLATION", fault_source=fault, earth_prior_drift=drift,
+                        physics_error_pct=round(err, 2), first_violation_frame=fv_frame,
+                        first_violation_s=fv_s, violation_reason=reason)
+
+
+def _keys_for(law_type: str, view: str, primary: str) -> list[str]:
+    keys = list(_CARD_KEYS.get((law_type, view), []))
+    if primary not in keys:
+        keys.append(primary)
+    return keys
+
+
+def audit_rollout(video: VideoResult, expected_params: dict[str, float], law_type: str, primary_param: str,
+                  calibration: CalibrationSpec, label: str = "", analysis_window_s: Optional[tuple[float, float]] = None,
+                  tolerance_pct: float = VERIFY_TOLERANCE_PCT) -> RolloutAudit:
+    """Track -> calibrate -> fit -> compare measured[primary] vs expected."""
+    track = track_ball(video.video_path)
+    i0, i1 = _window_indices(track, analysis_window_s)
+    tw = _windowed(track, i0, i1) if analysis_window_s else track
+    m = _measure(video.video_path, tw, calibration, law_type) if track.n_frames else None
+    return _audit(video, track, m, expected_params or {}, law_type, primary_param, calibration, label,
+                  analysis_window_s, tolerance_pct, _keys_for(law_type, calibration.view, primary_param))
+
+
+def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_id: str
+                 ) -> tuple[Optional[PhysicsCard], RolloutAudit]:
+    """Measure a source clip's law. Returns (card or None if INCONCLUSIVE, probe audit)."""
+    cal = source.calibration
+    track = track_ball(video.video_path)
+    window = source.analysis_window_s
+    i0, i1 = _window_indices(track, window)
+    tw = _windowed(track, i0, i1) if window else track
+    m = _measure(video.video_path, tw, cal, source.law_type) if track.n_frames else None
+    keys = _keys_for(source.law_type, cal.view, source.primary_param)
+    audit = _audit(video, track, m, dict(source.reference_params), source.law_type, source.primary_param, cal,
+                   source.label or video.label, window, VERIFY_TOLERANCE_PCT, keys)
+    if audit.status == "INCONCLUSIVE" or m is None:
+        return None, audit
+    params = {k: round(m.params[k], 4) for k in keys if k in m.params}
+    r2 = audit.fit_r2 if audit.fit_r2 is not None else m.r2.get(source.primary_param, 0.0)
+    card = PhysicsCard(
+        id=card_id, name=source.card_name, source_world=source.world, law_type=source.law_type,
+        params=params, confidence_r2=float(r2), px_per_meter=round(m.ppm, 3), frozen=True,
+        scenario_id=scenario_id, source_key=source.key, source_run_id=video.run_id,
+        calibration_method=m.method, notes=_card_notes(source.law_type, cal.view, params, m, r2),
+        created_at=config.now_iso())
+    return card, audit
+
+
+def _card_notes(law_type: str, view: str, p: dict, m: _Measurement, r2: float) -> str:
+    n = m.n_used
+    e = f", e = {p['restitution_e']:.2f}" if "restitution_e" in p else ""
+    if view == "top" and law_type == "friction":
+        return f"decel = {p.get('decel_mps2', float('nan')):.3f} m/s² from {n} sliding frames, R²={r2:.3f}"
+    if view == "top":
+        nb, na = m.extra.get("rail_frames", (0, 0))
+        return f"e = {p.get('restitution_e', float('nan')):.2f} from rail bounce ({nb}+{na} frames), R²={r2:.3f}"
+    if law_type == "strike_bounce":
+        roll = f", roll {p['roll_decel_mps2']:.2f} m/s²" if "roll_decel_mps2" in p else ""
+        return (f"v = {p.get('launch_speed_mps', float('nan')):.2f} m/s @ {p.get('launch_angle_deg', float('nan')):.1f}°, "
+                f"g = {p.get('g_mps2', float('nan')):.2f} m/s²{e}{roll} from {n} flight frames, R²={r2:.3f}")
+    return f"g = {p.get('g_mps2', float('nan')):.2f} m/s²{e} from {n} flight frames, R²={r2:.3f}"

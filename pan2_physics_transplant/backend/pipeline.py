@@ -1,0 +1,573 @@
+"""Orchestration: probe -> Physics Card -> compose -> render (vanilla vs transplanted) -> verify -> pair.
+
+Owned by Agent 4. Every path is read from `config.X` at CALL time (tests redirect them).
+tracker / composer / scenarios are resolved lazily through `_tracker()`, `_composer()`, `_scenarios()`
+so this module imports even while those are being written, and tests can swap them for fakes.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from . import config
+from .schemas import (
+    CalibrationSpec,
+    ComposedScript,
+    CompareBundle,
+    MysteryBundle,
+    PAN3PreferencePair,
+    PhysicsCard,
+    RolloutAudit,
+    Scenario,
+    VideoResult,
+)
+
+log = logging.getLogger("pipeline")
+
+Progress = Optional[Callable[..., None]]
+
+MYSTERY_ID = "mystery_dome"
+AMBIGUITY = {
+    "status": "AMBIGUOUS — PROBE REQUIRED",
+    "reason": "Scene tagged unknown_physics: no sky, horizon or floor cues; no verified Physics Card for this world.",
+}
+
+# Step names shown in the UI (server pre-registers these; unknown names are appended on the fly).
+STEP_COMPOSE = "Compose law"
+STEP_RENDER = "Render vanilla + transplanted"
+STEP_VERIFY = "Verify physics"
+STEP_EXPORT = "Export pair"
+
+
+# --------------------------------------------------------------- lazy deps
+def _tracker():
+    return importlib.import_module("backend.tracker")
+
+
+def _composer():
+    return importlib.import_module("backend.composer")
+
+
+def _scenarios():
+    return importlib.import_module("backend.scenarios")
+
+
+def get_scenario(scenario_id: str) -> Scenario:
+    return _scenarios().get_scenario(scenario_id)
+
+
+def list_scenarios() -> list[Scenario]:
+    return list(_scenarios().list_scenarios())
+
+
+# --------------------------------------------------------------- helpers
+def _emit(progress: Progress, step: str, status: str, detail: str = "") -> None:
+    if progress is None:
+        return
+    try:
+        progress(step, status, detail)
+    except Exception:  # a broken progress sink must never kill a run
+        log.exception("progress callback failed")
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if hasattr(data, "model_dump"):
+        data = data.model_dump(mode="json")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _source(scenario: Scenario, key: str):
+    for s in scenario.sources:
+        if s.key == key:
+            return s
+    raise KeyError(f"scenario {scenario.id!r} has no source {key!r}")
+
+
+def _client_backend(client) -> str:
+    return getattr(client, "name", None) or config.backend_name()
+
+
+def _write_audit(video: VideoResult, audit: RolloutAudit) -> None:
+    _write_json(Path(video.run_dir) / "audit.json", audit)
+
+
+def step_probe(key: str, label: str) -> str:
+    return f"Probe {key}: {label}"
+
+
+def step_extract(card_name: str) -> str:
+    return f"Extract {card_name}"
+
+
+def compare_step_names(scenario: Scenario) -> list[str]:
+    names = []
+    for src in scenario.sources:
+        names += [step_probe(src.key, src.label), step_extract(src.card_name)]
+    return names + [STEP_COMPOSE, STEP_RENDER, STEP_VERIFY, STEP_EXPORT]
+
+
+def mystery_step_names(scenario: Scenario) -> list[str]:
+    a, b = _source(scenario, "A"), _source(scenario, "B")
+    return ["Detect ambiguity", step_probe("B", b.label), step_extract(b.card_name),
+            step_extract(a.card_name), STEP_COMPOSE, "Render blind + chained shot", STEP_VERIFY, STEP_EXPORT]
+
+
+def probe_step_names(scenario: Scenario, key: str) -> list[str]:
+    src = _source(scenario, key)
+    return [step_probe(key, src.label), step_extract(src.card_name)]
+
+
+def resolve_starting_image(scenario: Scenario) -> Optional[str]:
+    """scenario.starting_image if that file exists under data/start_images (or as given), else None."""
+    if not scenario.starting_image:
+        return None
+    raw = Path(scenario.starting_image)
+    for cand in (Path(config.START_IMAGES_DIR) / raw.name, raw, Path(config.ROOT) / raw):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+# --------------------------------------------------------------- cards
+def _latest_card_path(scenario_id: str, key: str) -> Path:
+    return Path(config.CARDS_DIR) / f"latest_{scenario_id}_{key}.json"
+
+
+def _load_card(path: Path) -> Optional[PhysicsCard]:
+    data = _read_json(path)
+    if not data:
+        return None
+    try:
+        return PhysicsCard.model_validate(data)
+    except Exception:
+        return None
+
+
+def _save_card(card: PhysicsCard, scenario_id: str, key: str) -> None:
+    _write_json(Path(config.CARDS_DIR) / f"{card.id}.json", card)
+    _write_json(_latest_card_path(scenario_id, key), card)
+
+
+def _run_audit(run_id: Optional[str]) -> Optional[RolloutAudit]:
+    if not run_id:
+        return None
+    data = _read_json(Path(config.RUNS_DIR) / run_id / "audit.json")
+    if not data:
+        return None
+    try:
+        return RolloutAudit.model_validate(data)
+    except Exception:
+        return None
+
+
+def _card_backend(card: PhysicsCard) -> Optional[str]:
+    audit = _run_audit(card.source_run_id)
+    return audit.backend if audit else None
+
+
+def load_probe_audit(card: Optional[PhysicsCard]) -> Optional[RolloutAudit]:
+    """The audit.json of the run a (cached) card was extracted from, if still on disk."""
+    return _run_audit(card.source_run_id) if card else None
+
+
+def list_latest_cards() -> list[PhysicsCard]:
+    out = []
+    for p in sorted(Path(config.CARDS_DIR).glob("latest_*.json")):
+        card = _load_card(p)
+        if card:
+            out.append(card)
+    return out
+
+
+def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
+                     progress: Progress = None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
+    scenario = get_scenario(scenario_id)
+    source = _source(scenario, key)
+    client = client or config.get_client()
+    s_probe, s_extract = step_probe(key, source.label), step_extract(source.card_name)
+
+    _emit(progress, s_probe, "running", f"rendering 5 s probe clip (seed {seed})")
+    try:
+        video = client.generate(source.prompt, 5, seed, starting_image=None, label=f"{scenario_id}-probe{key}")
+    except Exception as exc:
+        _emit(progress, s_probe, "error", f"generation failed: {exc}")
+        raise
+    _emit(progress, s_probe, "done", video.run_id)
+
+    _emit(progress, s_extract, "running", "tracking ball + fitting law")
+    card, audit = _tracker().extract_card(
+        video, source, card_id=config.new_id(f"card-{scenario_id}-{key}"), scenario_id=scenario_id)
+    _write_audit(video, audit)
+    if card is not None:
+        _save_card(card, scenario_id, key)
+        _emit(progress, s_extract, "done", _card_summary(card))
+    else:
+        _emit(progress, s_extract, "error", f"probe {audit.status}: {audit.violation_reason or 'no card'}")
+    return card, audit
+
+
+def _card_summary(card: PhysicsCard) -> str:
+    params = ", ".join(f"{k}={v:.3g}" for k, v in card.params.items())
+    return f"{card.name}: {params} (R² {card.confidence_r2:.3f})"
+
+
+def get_or_probe_card(scenario_id: str, key: str, seed: int, reuse: bool = True, client=None,
+                      progress: Progress = None) -> tuple[Optional[PhysicsCard], Optional[RolloutAudit]]:
+    """Reuse the latest card for (scenario, source) when allowed; otherwise run the probe."""
+    if reuse:
+        candidates = [_latest_card_path(scenario_id, key)]
+        if scenario_id == MYSTERY_ID and key == "A":
+            # Mystery source A is the identical Earth Golf spec as lunar_golf A: same law, same card.
+            candidates.append(_latest_card_path("lunar_golf", "A"))
+        want_backend = _client_backend(client) if client is not None else config.backend_name()
+        for path in candidates:
+            card = _load_card(path)
+            if card is None:
+                continue
+            made_by = _card_backend(card)
+            if made_by is not None and made_by != want_backend:
+                continue  # never mix a synthetic card into a live run (or vice versa)
+            try:
+                src = _source(get_scenario(scenario_id), key)
+                _emit(progress, step_probe(key, src.label), "done", f"cached card {card.id}")
+                _emit(progress, step_extract(src.card_name), "done", _card_summary(card))
+            except Exception:
+                pass
+            return card, None
+    return run_source_probe(scenario_id, key, seed, client=client, progress=progress)
+
+
+# --------------------------------------------------------------- render + verify
+def _render_pair(client, scenario_id: str, vanilla_prompt: str, grounded_prompt: str, seed: int,
+                 starting_image: Optional[str], labels: tuple[str, str]
+                 ) -> tuple[Optional[VideoResult], Optional[VideoResult], list[str]]:
+    """Generate vanilla + transplanted concurrently with the SAME seed and starting image."""
+    errors: list[str] = []
+    with ThreadPoolExecutor(2) as pool:
+        fv = pool.submit(client.generate, vanilla_prompt, 5, seed, starting_image=starting_image,
+                         label=f"{scenario_id}-{labels[0]}")
+        ft = pool.submit(client.generate, grounded_prompt, 5, seed, starting_image=starting_image,
+                         label=f"{scenario_id}-{labels[1]}")
+        out = []
+        for name, fut in ((labels[0], fv), (labels[1], ft)):
+            try:
+                out.append(fut.result())
+            except Exception as exc:
+                log.error("%s generation failed: %s\n%s", name, exc, traceback.format_exc(limit=3))
+                errors.append(f"{name} generation failed: {exc}")
+                out.append(None)
+    return out[0], out[1], errors
+
+
+def _audit(video: Optional[VideoResult], composed: ComposedScript, target, calibration: CalibrationSpec,
+           label: str, errors: list[str]) -> Optional[RolloutAudit]:
+    if video is None:
+        return None
+    try:
+        audit = _tracker().audit_rollout(
+            video, composed.expected_params, target.law_type, target.primary_param, calibration,
+            label=label, analysis_window_s=target.analysis_window_s)
+    except Exception as exc:
+        log.error("audit %s failed: %s\n%s", label, exc, traceback.format_exc(limit=3))
+        errors.append(f"{label} audit failed: {exc}")
+        return None
+    _write_audit(video, audit)
+    return audit
+
+
+def _verify_detail(a: Optional[RolloutAudit]) -> str:
+    if a is None:
+        return "missing"
+    m = a.measured_params.get(a.primary_param)
+    err = f", err {a.physics_error_pct:.1f}%" if a.physics_error_pct is not None else ""
+    meas = f"{a.primary_param}={m:.3g}" if m is not None else "no measurement"
+    return f"{a.status} ({meas}{err})"
+
+
+# --------------------------------------------------------------- pairs
+def pair_verdict(vanilla: Optional[RolloutAudit], transplanted: Optional[RolloutAudit]) -> tuple[bool, str]:
+    """(exportable, note). Exportable only for vanilla VIOLATION + transplanted VERIFIED."""
+    if vanilla is None or transplanted is None:
+        missing = [n for n, a in (("Vanilla", vanilla), ("Transplanted", transplanted)) if a is None]
+        return False, f"{' and '.join(missing)} clip missing — not exported"
+    v, t = vanilla.status, transplanted.status
+    if v == "VIOLATION" and t == "VERIFIED":
+        return True, "Vanilla VIOLATION vs transplanted VERIFIED — preference pair exported"
+    if v == "VERIFIED" and t == "VERIFIED":
+        return False, "Both clips VERIFIED — nothing to correct"
+    if t == "INCONCLUSIVE":
+        return False, "Transplanted clip INCONCLUSIVE — not exported"
+    if t == "VIOLATION":
+        return False, "Transplanted clip also VIOLATION — transplant failed, not exported"
+    if v == "INCONCLUSIVE":
+        return False, "Vanilla clip INCONCLUSIVE — cannot prove a violation, not exported"
+    return False, f"Vanilla {v} / transplanted {t} — not exported"
+
+
+def build_pair(scenario_id: str, cards: list[PhysicsCard], composed: Optional[ComposedScript],
+               vanilla_audit: Optional[RolloutAudit], transplanted_audit: Optional[RolloutAudit],
+               starting_image: Optional[str], seed: int, backend: str) -> Optional[PAN3PreferencePair]:
+    ok, _ = pair_verdict(vanilla_audit, transplanted_audit)
+    if not ok or composed is None:
+        return None
+    v, t = vanilla_audit, transplanted_audit
+    pp = composed.primary_param
+    pair = PAN3PreferencePair(
+        pair_id=config.new_id(f"pair-{scenario_id}"),
+        created_at=config.now_iso(),
+        scenario_id=scenario_id,
+        backend=backend,
+        starting_image=starting_image,
+        composed_cards=[c for c in cards if c is not None],
+        seed=seed,
+        vanilla_prompt=v.prompt,
+        grounded_prompt=composed.prompt,
+        rejected_clip=v.clip_url,
+        verified_clip=t.clip_url,
+        rejected_run_id=v.run_id,
+        verified_run_id=t.run_id,
+        rejected_status=v.status,
+        verified_status=t.status,
+        violation_timestamp_s=v.first_violation_s,
+        measured_vs_expected={
+            "primary_param": pp,
+            "expected": composed.expected_params.get(pp),
+            "vanilla_measured": v.measured_params.get(pp),
+            "transplanted_measured": t.measured_params.get(pp),
+            "vanilla_error_pct": v.physics_error_pct,
+            "transplanted_error_pct": t.physics_error_pct,
+        },
+    )
+    _write_json(Path(config.PAIRS_DIR) / f"{pair.pair_id}.json", pair)
+    return pair
+
+
+def load_pair(pair_id: str) -> Optional[dict]:
+    if not pair_id or any(c in pair_id for c in "/\\") or ".." in pair_id:
+        return None
+    return _read_json(Path(config.PAIRS_DIR) / f"{pair_id}.json")
+
+
+# --------------------------------------------------------------- bundles
+def _save_bundle(bundle) -> None:
+    d = Path(config.BUNDLES_DIR) / bundle.scenario_id
+    _write_json(d / f"{bundle.bundle_id}.json", bundle)
+    _write_json(d / "latest.json", bundle)
+
+
+def latest_bundle(scenario_id: str) -> Optional[dict]:
+    if not scenario_id or any(c in scenario_id for c in "/\\") or ".." in scenario_id:
+        return None
+    return _read_json(Path(config.BUNDLES_DIR) / scenario_id / "latest.json")
+
+
+def _finish_pair(bundle, scenario_id: str, cards, composed, starting_image, seed, backend,
+                 errors: list[str], progress: Progress) -> None:
+    ok, note = pair_verdict(bundle.vanilla, bundle.transplanted)
+    pair = None
+    if ok:
+        try:
+            pair = build_pair(scenario_id, cards, composed, bundle.vanilla, bundle.transplanted,
+                              starting_image, seed, backend)
+        except Exception as exc:
+            log.exception("build_pair failed")
+            errors.append(f"pair export failed: {exc}")
+    bundle.pair_id = pair.pair_id if pair else None
+    bundle.pair_exportable = pair is not None
+    bundle.pair_note = "; ".join([note] + errors) if errors else note
+    _emit(progress, STEP_EXPORT, "done" if pair else ("error" if errors else "done"),
+          pair.pair_id if pair else note)
+
+
+def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
+                progress: Progress = None) -> CompareBundle:
+    scenario = get_scenario(scenario_id)
+    client = config.get_client()
+    backend = _client_backend(client)
+    bundle = CompareBundle(bundle_id=config.new_id(f"bundle-{scenario_id}"), scenario_id=scenario_id,
+                           backend=backend, created_at=config.now_iso(), seed=seed)
+    errors: list[str] = []
+
+    # 1) cards
+    cards: dict[str, Optional[PhysicsCard]] = {}
+    for key in ("A", "B"):
+        try:
+            card, audit = get_or_probe_card(scenario_id, key, seed, reuse=reuse_cards, client=client,
+                                            progress=progress)
+        except Exception as exc:
+            log.error("probe %s failed: %s\n%s", key, exc, traceback.format_exc(limit=3))
+            errors.append(f"Probe {key} failed: {exc}")
+            card, audit = None, None
+        cards[key] = card
+        if audit is None:
+            audit = load_probe_audit(card)
+        setattr(bundle, f"card_{key.lower()}", card)
+        setattr(bundle, f"probe_{key.lower()}", audit)
+
+    missing = [k for k in ("A", "B") if cards[k] is None]
+    if missing:
+        parts = []
+        for k in missing:
+            src = _source(scenario, k)
+            pa = getattr(bundle, f"probe_{k.lower()}")
+            why = f"{pa.status}: {pa.violation_reason}" if pa else "probe failed"
+            parts.append(f"Probe {k} ({src.label}) produced no {src.card_name} [{why}]")
+        bundle.pair_note = "; ".join(parts + errors) + " — cannot compose; nothing rendered."
+        for s in (STEP_COMPOSE, STEP_RENDER, STEP_VERIFY, STEP_EXPORT):
+            _emit(progress, s, "error", "skipped: missing Physics Card")
+        _save_bundle(bundle)
+        return bundle
+
+    # 2) compose
+    _emit(progress, STEP_COMPOSE, "running", "transplanting law into target scene")
+    try:
+        composed = _composer().compose(scenario, cards["A"], cards["B"])
+    except Exception as exc:
+        log.exception("compose failed")
+        bundle.pair_note = f"Composer failed: {exc}"
+        _emit(progress, STEP_COMPOSE, "error", str(exc))
+        _save_bundle(bundle)
+        return bundle
+    bundle.composed = composed
+    _emit(progress, STEP_COMPOSE, "done",
+          ", ".join(f"{k}={v:.3g}" for k, v in composed.expected_params.items()))
+
+    # 3) render vanilla + transplanted (same seed, same starting image)
+    target = scenario.target
+    start = resolve_starting_image(scenario)
+    _emit(progress, STEP_RENDER, "running", f"2 rollouts in parallel, seed {seed}")
+    v_video, t_video, gen_err = _render_pair(client, scenario_id, target.vanilla_prompt, composed.prompt,
+                                             seed, start, ("vanilla", "transplanted"))
+    errors += gen_err
+    _emit(progress, STEP_RENDER, "error" if gen_err else "done",
+          "; ".join(gen_err) or f"{v_video.run_id} | {t_video.run_id}")
+
+    # 4) verify
+    _emit(progress, STEP_VERIFY, "running", "tracking + fitting both clips")
+    bundle.vanilla = _audit(v_video, composed, target, target.calibration, "Vanilla PAN 2", errors)
+    bundle.transplanted = _audit(t_video, composed, target, target.calibration, "Physics Transplant", errors)
+    _emit(progress, STEP_VERIFY, "done",
+          f"vanilla {_verify_detail(bundle.vanilla)} | transplanted {_verify_detail(bundle.transplanted)}")
+
+    # 5) pair
+    start_ref = str(Path(start).relative_to(config.ROOT)).replace("\\", "/") if start and _under(start, config.ROOT) else start
+    _finish_pair(bundle, scenario_id, [cards["A"], cards["B"]], composed, start_ref, seed, backend, errors, progress)
+    _save_bundle(bundle)
+    return bundle
+
+
+def _under(path: str, root) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def run_mystery_chain(seed: int = 1000, reuse_cards: bool = False,
+                      progress: Progress = None) -> MysteryBundle:
+    """Unknown world: probe it (drop), read the hidden gravity, then chain the shot from the probe's
+    last frame with that law. reuse_cards=False by default: the fresh probe is the point."""
+    scenario = get_scenario(MYSTERY_ID)
+    client = config.get_client()
+    backend = _client_backend(client)
+    src_a, src_b = _source(scenario, "A"), _source(scenario, "B")
+    bundle = MysteryBundle(bundle_id=config.new_id(f"bundle-{MYSTERY_ID}"), backend=backend,
+                           created_at=config.now_iso(), seed=seed, ambiguity=dict(AMBIGUITY))
+    errors: list[str] = []
+    _emit(progress, "Detect ambiguity", "done", AMBIGUITY["status"])
+
+    # 1) probe the world (dome drop)
+    try:
+        probe_card, probe_audit = get_or_probe_card(MYSTERY_ID, "B", seed, reuse=reuse_cards, client=client,
+                                                    progress=progress)
+    except Exception as exc:
+        log.error("mystery probe failed: %s\n%s", exc, traceback.format_exc(limit=3))
+        probe_card, probe_audit = None, None
+        errors.append(f"Probe failed: {exc}")
+    bundle.probe_card = probe_card
+    bundle.probe = probe_audit or load_probe_audit(probe_card)
+
+    # 2) strike card (Earth golf; cached is fine — same law as lunar_golf A)
+    try:
+        strike_card, _ = get_or_probe_card(MYSTERY_ID, "A", scenario.default_seed, reuse=True, client=client,
+                                           progress=progress)
+    except Exception as exc:
+        log.error("strike probe failed: %s", exc)
+        strike_card = None
+        errors.append(f"Strike probe failed: {exc}")
+    bundle.strike_card = strike_card
+
+    def _abort(note: str) -> MysteryBundle:
+        bundle.pair_note = "; ".join([note] + errors)
+        for s in (STEP_COMPOSE, "Render blind + chained shot", STEP_VERIFY, STEP_EXPORT):
+            _emit(progress, s, "error", "skipped")
+        _save_bundle(bundle)
+        return bundle
+
+    if probe_card is None:
+        why = f"{bundle.probe.status}: {bundle.probe.violation_reason}" if bundle.probe else "probe failed"
+        return _abort(f"Probe produced no {src_b.card_name} [{why}] — world physics still unknown; refusing to compose.")
+    if strike_card is None:
+        return _abort(f"No {src_a.card_name} available — cannot compose.")
+
+    probe_run = probe_card.source_run_id or (bundle.probe.run_id if bundle.probe else None)
+    last_frame = Path(config.RUNS_DIR) / probe_run / "last_frame.png" if probe_run else None
+    if last_frame is None or not last_frame.is_file():
+        return _abort("Probe run's last_frame.png is missing — cannot chain clip 2.")
+
+    # 3) same camera: inherit the probe's px/m
+    calib = CalibrationSpec(method="fixed", px_per_meter_hint=probe_card.px_per_meter, view="side")
+    target = scenario.target.model_copy(update={"calibration": calib})
+    chained_scenario = scenario.model_copy(update={"target": target})
+
+    _emit(progress, STEP_COMPOSE, "running", "Earth strike + probed dome gravity")
+    try:
+        composed = _composer().compose(chained_scenario, strike_card, probe_card)
+    except Exception as exc:
+        log.exception("compose failed")
+        _emit(progress, STEP_COMPOSE, "error", str(exc))
+        return _abort(f"Composer failed: {exc}")
+    bundle.composed = composed
+    _emit(progress, STEP_COMPOSE, "done",
+          ", ".join(f"{k}={v:.3g}" for k, v in composed.expected_params.items()))
+
+    # 4) chained clip 2 (+ blind vanilla), both from the probe's last frame, same seed
+    bundle.chain = {
+        "source_run_id": probe_run,
+        "last_frame_url": config.run_url(probe_run, "last_frame.png"),
+        "starting_frame_uploaded": True,
+    }
+    step_render = "Render blind + chained shot"
+    _emit(progress, step_render, "running", f"starting frame = {probe_run}/last_frame.png")
+    v_video, t_video, gen_err = _render_pair(client, MYSTERY_ID, target.vanilla_prompt, composed.prompt, seed,
+                                             str(last_frame), ("blind", "chained"))
+    errors += gen_err
+    _emit(progress, step_render, "error" if gen_err else "done",
+          "; ".join(gen_err) or f"{v_video.run_id} | {t_video.run_id}")
+
+    _emit(progress, STEP_VERIFY, "running", f"fixed calibration {probe_card.px_per_meter:.1f} px/m (probe camera)")
+    bundle.vanilla = _audit(v_video, composed, target, calib, "Blind shot (no probe)", errors)
+    bundle.transplanted = _audit(t_video, composed, target, calib, "Chained shot (probed law)", errors)
+    _emit(progress, STEP_VERIFY, "done",
+          f"blind {_verify_detail(bundle.vanilla)} | chained {_verify_detail(bundle.transplanted)}")
+
+    _finish_pair(bundle, MYSTERY_ID, [strike_card, probe_card], composed, bundle.chain["last_frame_url"], seed,
+                 backend, errors, progress)
+    _save_bundle(bundle)
+    return bundle

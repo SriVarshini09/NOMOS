@@ -1,0 +1,215 @@
+{
+  "created_at": "2026-12-13T19:20:54+00:00",
+  "backend": "mock",
+  "note": "SYNTHETIC — mock renderer; validates the pipeline, not PAN 2",
+  "arms": {
+    "vanilla": {
+      "n": 8,
+      "pct_verified": 0.0,
+      "pct_violation": 100.0,
+      "pct_inconclusive": 0.0,
+      "mean_error_pct": 360.93
+    },
+    "transplanted": {
+      "n": 8,
+      "pct_verified": 100.0,
+      "pct_violation": 0.0,
+      "pct_inconclusive": 0.0,
+      "mean_error_pct": 1.25
+    }
+  },
+  "rows": [
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1000,
+      "arm": "vanilla",
+      "run_id": "20261213-112036-lunar_golf-bench-vanilla-s1000-8d58",
+      "status": "VIOLATION",
+      "fault_source": "PERCEPTUAL_MMDIT",
+      "primary_param": "g_mps2",
+      "measured": 9.8485,
+      "expected": 1.62,
+      "physics_error_pct": 507.93
+    },
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1000,
+      "arm": "transplanted",
+      "run_id": "20261213-112036-lunar_golf-bench-transplanted-s1000-6a8e",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "g_mps2",
+      "measured": 1.6178,
+      "expected": 1.62,
+      "physics_error_pct": 0.14
+    },
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1001,
+      "arm": "vanilla",
+      "run_id": "20261213-112039-lunar_golf-bench-vanilla-s1001-9d5f",
+      "status": "VIOLATION",
+      "fault_source": "PERCEPTUAL_MMDIT",
+      "primary_param": "g_mps2",
+      "measured": 9.9225,
+      "expected": 1.62,
+      "physics_error_pct": 512.5
+    },
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1001,
+      "arm": "transplanted",
+      "run_id": "20261213-112039-lunar_golf-bench-transplanted-s1001-1261",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "g_mps2",
+      "measured": 1.6309,
+      "expected": 1.62,
+      "physics_error_pct": 0.67
+    },
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1002,
+      "arm": "vanilla",
+      "run_id": "20261213-112041-lunar_golf-bench-vanilla-s1002-f5cd",
+      "status": "VIOLATION",
+      "fault_source": "PERCEPTUAL_MMDIT",
+      "primary_param": "g_mps2",
+      "measured": 9.8075,
+      "expected": 1.62,
+      "physics_error_pct": 505.4
+    },
+    {
+      "scenario_id": "lunar_golf",
+      "seed": 1002,
+      "arm": "transplanted",
+      "run_id": "20261213-112041-lunar_golf-bench-transplanted-s1002-400a",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "g_mps2",
+      "measured": 1.6131,
+      "expected": 1.62,
+      "physics_error_pct": 0.43
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1000,
+      "arm": "vanilla",
+      "run_id": "20261213-112043-ice_bank-bench-vanilla-s1000-eb6c",
+      "status": "VIOLATION",
+      "fault_source": "CONCEPTUAL_LLM",
+      "primary_param": "decel_mps2",
+      "measured": 2.011,
+      "expected": 0.45,
+      "physics_error_pct": 346.89
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1000,
+      "arm": "transplanted",
+      "run_id": "20261213-112043-ice_bank-bench-transplanted-s1000-948a",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "decel_mps2",
+      "measured": 0.4597,
+      "expected": 0.45,
+      "physics_error_pct": 2.15
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1001,
+      "arm": "vanilla",
+      "run_id": "20261213-112045-ice_bank-bench-vanilla-s1001-24bc",
+      "status": "VIOLATION",
+      "fault_source": "CONCEPTUAL_LLM",
+      "primary_param": "decel_mps2",
+      "measured": 1.9616,
+      "expected": 0.45,
+      "physics_error_pct": 335.92
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1001,
+      "arm": "transplanted",
+      "run_id": "20261213-112045-ice_bank-bench-transplanted-s1001-4451",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "decel_mps2",
+      "measured": 0.4313,
+      "expected": 0.45,
+      "physics_error_pct": 4.16
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1002,
+      "arm": "vanilla",
+      "run_id": "20261213-112048-ice_bank-bench-vanilla-s1002-6053",
+      "status": "VIOLATION",
+      "fault_source": "CONCEPTUAL_LLM",
+      "primary_param": "decel_mps2",
+      "measured": 2.0115,
+      "expected": 0.45,
+      "physics_error_pct": 347.0
+    },
+    {
+      "scenario_id": "ice_bank",
+      "seed": 1002,
+      "arm": "transplanted",
+      "run_id": "20261213-112048-ice_bank-bench-transplanted-s1002-19d5",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "decel_mps2",
+      "measured": 0.4424,
+      "expected": 0.45,
+      "physics_error_pct": 1.69
+    },
+    {
+      "scenario_id": "mystery_dome",
+      "seed": 1000,
+      "arm": "vanilla",
+      "run_id": "20261213-112050-mystery_dome-bench-vanilla-s1000-39af",
+      "status": "VIOLATION",
+      "fault_source": "CONCEPTUAL_LLM",
+      "primary_param": "g_mps2",
+      "measured": 9.8636,
+      "expected": 3.71,
+      "physics_error_pct": 165.87
+    },
+    {
+      "scenario_id": "mystery_dome",
+      "seed": 1000,
+      "arm": "transplanted",
+      "run_id": "20261213-112050-mystery_dome-bench-transplanted-s1000-febd",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "g_mps2",
+      "measured": 3.7145,
+      "expected": 3.71,
+      "physics_error_pct": 0.12
+    },
+    {
+      "scenario_id": "mystery_dome",
+      "seed": 1001,
+      "arm": "vanilla",
+      "run_id": "20261213-112052-mystery_dome-bench-vanilla-s1001-dde9",
+      "status": "VIOLATION",
+      "fault_source": "CONCEPTUAL_LLM",
+      "primary_param": "g_mps2",
+      "measured": 9.8659,
+      "expected": 3.71,
+      "physics_error_pct": 165.93
+    },
+    {
+      "scenario_id": "mystery_dome",
+      "seed": 1001,
+      "arm": "transplanted",
+      "run_id": "20261213-112052-mystery_dome-bench-transplanted-s1001-f04c",
+      "status": "VERIFIED",
+      "fault_source": "NONE",
+      "primary_param": "g_mps2",
+      "measured": 3.7348,
+      "expected": 3.71,
+      "physics_error_pct": 0.67
+    }
+  ]
+}

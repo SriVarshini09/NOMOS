@@ -1,0 +1,224 @@
+[
+ {
+  "id": "lunar_golf",
+  "title": "Lunar Golf",
+  "kind": "compare",
+  "tagline": "Earth swing + Moon gravity -> golf on the Moon",
+  "description": "Transplant an Earth golfer's strike-and-bounce behaviour into lunar gravity. Vanilla PAN 2 knows the Moon looks grey but snaps back to Earth gravity; the transplanted script pins g = 1.62 m/s².",
+  "sources": [
+   {
+    "key": "A",
+    "label": "Earth Golf",
+    "world": "earth",
+    "scene": "golf_earth",
+    "prompt": "Earth Golf probe clip.",
+    "law_type": "strike_bounce",
+    "card_name": "Strike & Bounce Card",
+    "calibration": {
+     "method": "flagstick",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "g_mps2",
+    "analysis_window_s": null
+   },
+   {
+    "key": "B",
+    "label": "Moon Drop",
+    "world": "moon",
+    "scene": "moon_drop",
+    "prompt": "Moon Drop probe clip.",
+    "law_type": "gravity",
+    "card_name": "Gravity Card",
+    "calibration": {
+     "method": "drop_height",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "g_mps2",
+    "analysis_window_s": null
+   }
+  ],
+  "target": {
+   "world": "moon",
+   "scene": "golf_moon",
+   "title": "Golf on the Moon",
+   "vanilla_prompt": "Golf on the Moon.",
+   "law_type": "gravity",
+   "primary_param": "g_mps2",
+   "calibration": {
+    "method": "fixed",
+    "ref_m": null,
+    "px_per_meter_hint": 100.0,
+    "allow_hint_fallback": false,
+    "view": "side"
+   },
+   "analysis_window_s": null,
+   "composer_kind": "lunar_golf",
+   "constraints": {}
+  },
+  "starting_image": null,
+  "default_seed": 1000,
+  "unknown_physics": false,
+  "benchmark_seeds": [
+   1000,
+   1001,
+   1002
+  ],
+  "has_cache": true
+ },
+ {
+  "id": "ice_bank",
+  "title": "Ice Bank Shot",
+  "kind": "compare",
+  "tagline": "Ice friction + rail bounce -> a bank shot on ice",
+  "description": "Compose a measured ice friction law with a measured rail restitution to script a bank shot that lands on target. Vanilla PAN 2 slides the puck like it's on carpet.",
+  "sources": [
+   {
+    "key": "A",
+    "label": "Ice Slide",
+    "world": "ice",
+    "scene": "ice_slide",
+    "prompt": "Ice Slide probe clip.",
+    "law_type": "friction",
+    "card_name": "Friction Card",
+    "calibration": {
+     "method": "fixed",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "decel_mps2",
+    "analysis_window_s": null
+   },
+   {
+    "key": "B",
+    "label": "Rail Bounce",
+    "world": "ice",
+    "scene": "rail_bounce",
+    "prompt": "Rail Bounce probe clip.",
+    "law_type": "strike_bounce",
+    "card_name": "Rail Bounce Card",
+    "calibration": {
+     "method": "fixed",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "restitution_e",
+    "analysis_window_s": null
+   }
+  ],
+  "target": {
+   "world": "ice",
+   "scene": "ice_putt",
+   "title": "Bank Shot on Ice",
+   "vanilla_prompt": "Bank Shot on Ice.",
+   "law_type": "friction",
+   "primary_param": "decel_mps2",
+   "calibration": {
+    "method": "fixed",
+    "ref_m": null,
+    "px_per_meter_hint": 100.0,
+    "allow_hint_fallback": false,
+    "view": "side"
+   },
+   "analysis_window_s": null,
+   "composer_kind": "ice_bank",
+   "constraints": {}
+  },
+  "starting_image": null,
+  "default_seed": 1000,
+  "unknown_physics": false,
+  "benchmark_seeds": [
+   1000,
+   1001,
+   1002
+  ],
+  "has_cache": false
+ },
+ {
+  "id": "mystery_dome",
+  "title": "Mystery Dome",
+  "kind": "mystery",
+  "tagline": "Unknown world: probe first, then shoot",
+  "description": "A sealed dome with unknown gravity. No card exists, so the console chains two PAN 2 clips: a drop probe to measure the law, then a golf shot continued from the probe's last frame.",
+  "sources": [
+   {
+    "key": "A",
+    "label": "Earth Golf",
+    "world": "earth",
+    "scene": "golf_earth",
+    "prompt": "Earth Golf probe clip.",
+    "law_type": "strike_bounce",
+    "card_name": "Strike & Bounce Card",
+    "calibration": {
+     "method": "flagstick",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "g_mps2",
+    "analysis_window_s": null
+   },
+   {
+    "key": "B",
+    "label": "Dome Drop Probe",
+    "world": "dome",
+    "scene": "dome_drop",
+    "prompt": "Dome Drop Probe probe clip.",
+    "law_type": "gravity",
+    "card_name": "Dome Gravity Card",
+    "calibration": {
+     "method": "drop_height",
+     "ref_m": null,
+     "px_per_meter_hint": null,
+     "allow_hint_fallback": false,
+     "view": "side"
+    },
+    "reference_params": {},
+    "primary_param": "g_mps2",
+    "analysis_window_s": null
+   }
+  ],
+  "target": {
+   "world": "dome",
+   "scene": "dome_shot",
+   "title": "Golf in the Mystery Dome",
+   "vanilla_prompt": "Golf in the Mystery Dome.",
+   "law_type": "gravity",
+   "primary_param": "g_mps2",
+   "calibration": {
+    "method": "fixed",
+    "ref_m": null,
+    "px_per_meter_hint": 100.0,
+    "allow_hint_fallback": false,
+    "view": "side"
+   },
+   "analysis_window_s": null,
+   "composer_kind": "dome_shot",
+   "constraints": {}
+  },
+  "starting_image": null,
+  "default_seed": 1000,
+  "unknown_physics": true,
+  "benchmark_seeds": [
+   1000,
+   1001,
+   1002
+  ],
+  "has_cache": true
+ }
+]

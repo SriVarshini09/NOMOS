@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Physics Transplant Console · PAN 2</title>
+<script>
+  // Asset base: FastAPI serves this page at "/" with assets under "/static/".
+  // For offline dev (static server from the project root) the page lives at "/frontend/index.html"
+  // and assets sit next to it. Any non-root path -> use the page's own directory.
+  (function () {
+    var p = location.pathname || "/";
+    var base = (p === "/" || p === "") ? "/static/" : p.replace(/[^\/]*$/, "");
+    window.__ASSET_BASE__ = base;
+    document.write('<link rel="stylesheet" href="' + base + 'styles.css">' +
+                   '<script type="module" src="' + base + 'app.js"><\/script>');
+  })();
+</script>
+</head>
+<body>
+<div id="app">
+  <!-- ============================================================ top bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><span></span><span></span></div>
+      <div class="brand-text">
+        <div class="brand-name">Physics Transplant Console</div>
+        <div class="brand-sub">PAN 2 · IFM Build Day</div>
+      </div>
+    </div>
+    <nav class="segmented" id="scenarioSeg" aria-label="Scenario"></nav>
+    <div class="topbar-right">
+      <span class="badge badge-muted" id="backendBadge" title="Backend status">BACKEND …</span>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="console" role="tab">Console</button>
+        <button class="tab" data-tab="benchmark" role="tab">Benchmark</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============================================================ console -->
+  <main id="consoleView" class="console">
+    <!-- physics cards strip -->
+    <section class="cards-strip" id="cardsStrip">
+      <div class="pcard" id="cardA"></div>
+      <div class="strip-op" aria-hidden="true">+</div>
+      <div class="pcard" id="cardB"></div>
+      <div class="strip-op strip-arrow" aria-hidden="true">
+        <svg viewBox="0 0 40 16" width="40" height="16"><path d="M0 8h34M28 2l7 6-7 6" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+      </div>
+      <button class="composed" id="composedBadge" type="button" aria-expanded="false"></button>
+      <div class="derivation-pop" id="derivationPop" hidden></div>
+    </section>
+
+    <!-- mystery banner -->
+    <section class="mystery-banner" id="mysteryBanner" hidden></section>
+
+    <!-- stage -->
+    <section class="stage" id="stage">
+      <div class="empty-state" id="emptyState" hidden></div>
+
+      <div class="split" id="split">
+        <div class="vpanel" id="panelL">
+          <div class="vhead">
+            <div class="vlabel" id="labelL">VANILLA PAN 2</div>
+            <div class="vchips"><span class="fault-slot" id="faultL"></span><span class="chip" id="chipL"></span></div>
+          </div>
+          <div class="vwrap" id="wrapL">
+            <video id="videoL" muted playsinline preload="auto"></video>
+            <div class="vplaceholder" id="phL" hidden></div>
+            <canvas class="overlay" id="canvasL"></canvas>
+          </div>
+          <div class="verifier" id="verifierL"></div>
+        </div>
+        <div class="vpanel" id="panelR">
+          <div class="vhead">
+            <div class="vlabel" id="labelR">TRANSPLANTED PAN 2</div>
+            <div class="vchips"><span class="fault-slot" id="faultR"></span><span class="chip" id="chipR"></span></div>
+          </div>
+          <div class="vwrap" id="wrapR">
+            <video id="videoR" muted playsinline preload="auto"></video>
+            <div class="vplaceholder" id="phR" hidden></div>
+            <canvas class="overlay" id="canvasR"></canvas>
+          </div>
+          <div class="verifier" id="verifierR"></div>
+        </div>
+        <div class="reveal" id="reveal" hidden></div>
+      </div>
+
+      <!-- shared transport -->
+      <div class="transport" id="transport">
+        <button class="btn btn-icon" id="playBtn" title="Play / Pause (Space)" aria-label="Play">
+          <svg class="i-play" viewBox="0 0 24 24" width="20" height="20"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24" width="20" height="20"><path d="M6 4h4.5v16H6zM13.5 4H18v16h-4.5z" fill="currentColor"/></svg>
+        </button>
+        <input type="range" id="scrubber" min="0" max="1000" step="1" value="0" aria-label="Scrub">
+        <div class="timecode mono" id="timecode">0.00 / 0.00 s</div>
+        <div class="seg-mini" id="rateSeg">
+          <button data-rate="0.25">0.25×</button><button data-rate="0.5">0.5×</button><button data-rate="1" class="on">1×</button>
+        </div>
+        <button class="toggle on" id="loopBtn" title="Loop">Loop</button>
+        <span class="transport-sep"></span>
+        <button class="toggle on" id="tglMeasured" title="Tracked ball path"><i class="sw sw-measured"></i>Measured arc</button>
+        <button class="toggle on" id="tglPredicted" title="Path predicted by the law"><i class="sw sw-predicted"></i>Law prediction</button>
+        <button class="btn btn-danger" id="freezeBtn" title="Freeze at first violation (F)">Freeze First Violation</button>
+      </div>
+    </section>
+
+    <!-- action bar -->
+    <section class="actionbar">
+      <div class="actions-left">
+        <button class="btn btn-ghost" id="captionBtn" aria-expanded="false">PAN 2 LLM Caption <span class="caret">▾</span></button>
+        <div class="bundle-meta mono" id="bundleMeta"></div>
+      </div>
+      <div class="actions-right">
+        <div class="export-wrap">
+          <button class="btn btn-accent-outline" id="exportBtn" disabled>Export PAN-3 Preference Pair (.json)</button>
+          <div class="export-note" id="exportNote"></div>
+        </div>
+        <span class="actions-sep"></span>
+        <label class="seed">Seed <input type="number" id="seedInput" value="1000" min="0" step="1" class="mono"></label>
+        <label class="reprobe" title="Re-measure the source Physics Cards instead of reusing frozen ones"><input type="checkbox" id="reprobeChk"> Re-probe cards</label>
+        <button class="btn btn-primary" id="runBtn">Run Live</button>
+      </div>
+    </section>
+    <section class="captions" id="captions" hidden></section>
+  </main>
+
+  <!-- ============================================================ benchmark -->
+  <main id="benchView" class="bench" hidden></main>
+</div>
+
+<div class="job-panel" id="jobPanel" hidden></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

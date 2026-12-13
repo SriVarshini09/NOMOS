@@ -1,0 +1,1335 @@
+// Physics Transplant Console — vanilla ES module, zero external dependencies.
+// Codes strictly against CONTRACT.md "HTTP API" + backend/schemas.py JSON shapes.
+
+const FIXTURES = new URLSearchParams(location.search).has("fixtures");
+const FRAME_S = 1 / 24;
+const SYNC_TOL_S = 0.04;
+const TOL_PCT = 15;
+const EARTH_G = 9.81;
+
+// ------------------------------------------------------------------ helpers
+const $ = (sel, root = document) => root.querySelector(sel);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const fmt = (v, d = 2) => (isNum(v) ? v.toFixed(d) : "—");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function h(tag, attrs = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k === "html") n.innerHTML = v;
+    else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+
+const PARAM_META = {
+  g_mps2: { sym: "g", unit: "m/s²" },
+  decel_mps2: { sym: "decel", unit: "m/s²" },
+  roll_decel_mps2: { sym: "roll", unit: "m/s²" },
+  restitution_e: { sym: "e", unit: "" },
+  launch_speed_mps: { sym: "launch", unit: "m/s" },
+  launch_angle_deg: { sym: "angle", unit: "°" },
+  swing_scale: { sym: "swing×", unit: "" },
+};
+const PARAM_ORDER = ["g_mps2", "decel_mps2", "restitution_e", "launch_speed_mps", "launch_angle_deg", "roll_decel_mps2", "swing_scale"];
+const paramSym = (k) => PARAM_META[k]?.sym ?? k;
+const paramUnit = (k) => PARAM_META[k]?.unit ?? "";
+function paramText(k, v) {
+  const u = paramUnit(k);
+  return `${fmt(v)}${u ? (u === "°" ? "°" : " " + u) : ""}`;
+}
+function orderedParams(obj) {
+  const keys = Object.keys(obj || {});
+  return keys.sort((a, b) => {
+    const ia = PARAM_ORDER.indexOf(a), ib = PARAM_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+}
+function paramChip(k, v, hl = false) {
+  return h("span", { class: "param" + (hl ? " hl" : "") }, h("b", {}, paramSym(k)), paramText(k, v));
+}
+
+const WORLD_COLORS = { earth: "#60a5fa", moon: "#cbd5e1", ice: "#7dd3fc", dome: "#f5a524" };
+const worldColor = (w) => WORLD_COLORS[String(w || "").toLowerCase()] || "#9aa2b5";
+
+// ------------------------------------------------------------------ toasts
+function toast(msg, kind = "error", ms = 5200) {
+  const t = h("div", { class: `toast ${kind}` }, msg);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), ms);
+}
+
+// ------------------------------------------------------------------ API layer
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  if (FIXTURES) return fixtureApi(path, method, body);
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+    });
+  } catch (e) {
+    throw new ApiError(0, `Network error on ${path}: ${e.message}`);
+  }
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const j = await res.json();
+      if (j && j.detail != null) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+    } catch { /* non-JSON error */ }
+    throw new ApiError(res.status, detail);
+  }
+  try { return await res.json(); } catch { throw new ApiError(res.status, `Bad JSON from ${path}`); }
+}
+
+// ---- offline fixtures (?fixtures=1)
+const fixtureUrl = (name) => new URL(`fixtures/${name}`, import.meta.url).href;
+async function loadFixture(name) {
+  const r = await fetch(fixtureUrl(name), { cache: "no-store" });
+  if (!r.ok) throw new ApiError(r.status, `fixture ${name} missing`);
+  return r.json();
+}
+const fakeJobs = new Map();
+async function fixtureApi(path, method, body) {
+  await sleep(90);
+  if (path === "/api/health") return { backend: "mock", reactor_configured: false, version: "1.0" };
+  if (path === "/api/scenarios") return loadFixture("scenarios.json");
+  if (path === "/api/benchmark") return loadFixture("benchmark.json");
+  let m = path.match(/^\/api\/scenario\/([^/]+)\/latest$/);
+  if (m) {
+    if (m[1] === "lunar_golf") return loadFixture("compare_lunar.json");
+    if (m[1] === "mystery_dome") return loadFixture("mystery.json");
+    throw new ApiError(404, "No cached bundle for this scenario");
+  }
+  if (method === "POST") {
+    const id = "fx-" + Math.random().toString(16).slice(2, 8);
+    let steps, result = null, fail = null, kind;
+    if (path === "/api/run-compare") {
+      kind = "compare";
+      steps = ["Probe source A → Physics Card", "Probe source B → Physics Card", "Compose grounded script",
+        "Render vanilla PAN 2", "Render transplanted PAN 2", "Verify both clips", "Build PAN-3 pair"];
+      if (body?.scenario_id === "lunar_golf") result = "compare_lunar.json";
+      else fail = "fixture mode: no fixture for " + body?.scenario_id;
+    } else if (path === "/api/run-mystery-chain") {
+      kind = "mystery";
+      steps = ["Render probe drop (clip 1)", "Extract Dome Gravity Card", "Compose chained script",
+        "Render blind shot (vanilla)", "Render chained shot (clip 2 from last_frame.png)", "Verify both clips", "Build PAN-3 pair"];
+      result = "mystery.json";
+    } else if (path === "/api/benchmark/run") {
+      kind = "benchmark";
+      steps = ["lunar_golf × 3 seeds", "ice_bank × 3 seeds", "mystery_dome × 3 seeds", "Aggregate"];
+      result = "benchmark.json";
+    } else throw new ApiError(404, "Not Found");
+    if (body?.reuse_cards === true) steps = steps.filter((s) => !s.startsWith("Probe source"));
+    fakeJobs.set(id, { kind, steps, result, fail, t0: performance.now() });
+    return { job_id: id };
+  }
+  m = path.match(/^\/api\/jobs\/(.+)$/);
+  if (m) {
+    const j = fakeJobs.get(m[1]);
+    if (!j) throw new ApiError(404, "Unknown job");
+    const k = Math.floor((performance.now() - j.t0) / 650);
+    const failAt = j.fail ? 2 : Infinity;
+    const steps = j.steps.map((name, i) => ({
+      name,
+      status: i >= failAt && i === Math.min(k, failAt) ? "error" : i < k && i < failAt ? "done" : i === k ? "running" : "pending",
+      detail: i < k ? "ok" : i === k ? "working…" : "",
+    }));
+    if (j.fail && k >= failAt) return { job_id: m[1], kind: j.kind, status: "error", steps, result: null, error: j.fail };
+    if (k >= j.steps.length) return { job_id: m[1], kind: j.kind, status: "done", steps, result: await loadFixture(j.result), error: null };
+    return { job_id: m[1], kind: j.kind, status: "running", steps, result: null, error: null };
+  }
+  throw new ApiError(404, "Not Found");
+}
+
+// ------------------------------------------------------------------ state
+const state = {
+  health: null,
+  scenarios: [],
+  scenarioId: null,
+  bundle: null,
+  bundles: new Map(), // client cache: scenario_id -> bundle
+  tab: "console",
+  showMeasured: true,
+  showPredicted: true,
+  flashUntil: 0,
+  mode: "split", // "split" | "probe" | "empty"
+  story: { token: 0, phase: "idle" }, // idle | ready | probe | reveal | solved | done
+  jobRunning: false,
+  benchmark: null,
+};
+const scenarioById = (id) => state.scenarios.find((s) => s.id === id) || null;
+const currentScenario = () => scenarioById(state.scenarioId);
+
+// ------------------------------------------------------------------ status semantics (CONTRACT.md)
+function statusInfo(a) {
+  if (!a) return { label: "NO CLIP", cls: "none", color: "#646d82" };
+  if (a.status === "VERIFIED") return { label: "VERIFIED", cls: "verified", color: "#2dd4bf" };
+  if (a.status === "VIOLATION") return a.earth_prior_drift
+    ? { label: "EARTH-PRIOR DRIFT", cls: "violation", color: "#f25555" }
+    : { label: "VIOLATION", cls: "violation", color: "#f25555" };
+  if (a.status === "INCONCLUSIVE") return { label: "INCONCLUSIVE", cls: "inconclusive", color: "#8a93a6" };
+  return { label: String(a.status || "UNKNOWN"), cls: "none", color: "#646d82" };
+}
+function faultInfo(a) {
+  const f = a?.fault_source;
+  if (!a || !f || f === "NONE") return null;
+  if (f === "CONCEPTUAL_LLM") return { label: "LLM BRAIN", cls: "llm",
+    tip: "The LLM brain's timed script planned the wrong physics; the renderer faithfully drew a wrong plan." };
+  if (f === "PERCEPTUAL_MMDIT") return { label: "MMDiT RENDERER", cls: "mmdit",
+    tip: a.earth_prior_drift
+      ? "The LLM's script got the physics right, but the renderer drifted back to Earth gravity."
+      : "The LLM's script got the physics right, but the MMDiT renderer did not follow it." };
+  if (f === "TRACKING") return { label: "TRACKING", cls: "tracking",
+    tip: "The verifier could not measure reliably (detection, calibration or fit failed), so no physics claim is made." };
+  return { label: f, cls: "tracking", tip: f };
+}
+function signedErrPct(a) {
+  if (!a) return null;
+  const m = a.measured_params?.[a.primary_param];
+  const e = a.expected_params?.[a.primary_param];
+  if (isNum(m) && isNum(e) && e !== 0) return ((m - e) / e) * 100;
+  return isNum(a.physics_error_pct) ? a.physics_error_pct : null;
+}
+
+// ------------------------------------------------------------------ players + clock
+const sides = {
+  L: { key: "L", video: $("#videoL"), canvas: $("#canvasL"), wrap: $("#wrapL"), ph: $("#phL"), chip: $("#chipL"), faultSlot: $("#faultL"), label: $("#labelL"), ver: $("#verifierL"), audit: null, failed: false, src: "", loadToken: 0 },
+  R: { key: "R", video: $("#videoR"), canvas: $("#canvasR"), wrap: $("#wrapR"), ph: $("#phR"), chip: $("#chipR"), faultSlot: $("#faultR"), label: $("#labelR"), ver: $("#verifierR"), audit: null, failed: false, src: "", loadToken: 0 },
+};
+const clock = { t: 0, playing: false, rate: 1, loop: true, last: performance.now(), onEnded: null, dragging: false };
+
+for (const s of Object.values(sides)) {
+  s.video.muted = true;
+  s.video.addEventListener("error", () => {
+    if (!s.src || !s.video.getAttribute("src")) return;
+    s.failed = true;
+    showPlaceholder(s, "Clip unavailable — replaying tracked audit data");
+  });
+  s.video.addEventListener("loadedmetadata", () => {
+    s.failed = false;
+    s.ph.hidden = true;
+    try { s.video.currentTime = Math.min(clock.t, s.video.duration || clock.t); } catch { /* ignore */ }
+  });
+}
+
+function showPlaceholder(s, text) {
+  s.ph.hidden = false;
+  s.ph.innerHTML = "";
+  s.ph.append(h("span", {}, text));
+}
+
+// Clips are fetched whole into blob: URLs so seeking/frame-stepping works even if a server
+// (or proxy) ignores HTTP Range requests, and so switching scenarios never re-downloads.
+const clipCache = new Map(); // clip_url -> Promise<objectURL>
+function loadClip(url) {
+  if (!clipCache.has(url)) {
+    const p = fetch(url).then((r) => {
+      if (!r.ok) throw new Error(`${r.status}`);
+      return r.blob();
+    }).then((b) => URL.createObjectURL(b));
+    p.catch(() => clipCache.delete(url)); // allow a retry later
+    clipCache.set(url, p);
+  }
+  return clipCache.get(url);
+}
+
+function setSide(key, audit, label) {
+  const s = sides[key];
+  s.audit = audit || null;
+  s.label.textContent = label;
+  const si = statusInfo(audit);
+  s.chip.className = `chip chip-${si.cls}`;
+  const noExpected = audit && !Object.keys(audit.expected_params || {}).length && audit.status === "VERIFIED";
+  s.chip.textContent = audit ? (noExpected ? "LAW MEASURED" : si.label) : "";
+  const url = audit?.clip_url || "";
+  if (url !== s.src) {
+    s.src = url;
+    s.failed = false;
+    const token = ++s.loadToken;
+    if (url) {
+      s.ph.hidden = true;
+      s.video.removeAttribute("src");
+      s.video.load();
+      loadClip(url).then((objUrl) => {
+        if (token !== s.loadToken) return;
+        s.video.src = objUrl;
+        s.video.load();
+      }).catch((e) => {
+        if (token !== s.loadToken) return;
+        s.failed = true;
+        showPlaceholder(s, `Clip unavailable (${e.message}) — replaying tracked audit data`);
+      });
+    } else {
+      s.video.removeAttribute("src");
+      s.video.load();
+      showPlaceholder(s, audit ? "No clip URL in audit" : "No clip");
+    }
+  }
+  s.video.loop = clock.loop;
+  renderVerifier(s);
+}
+
+const usable = (s) => !!s.src && !s.failed && s.video.readyState >= 1;
+// Left video is the master clock; if it is missing/broken a virtual clock drives everything.
+const master = () => (usable(sides.L) ? sides.L.video : null);
+function duration() {
+  const m = master();
+  if (m && isNum(m.duration) && m.duration > 0) return m.duration;
+  const a = sides.L.audit || sides.R.audit;
+  if (a && isNum(a.n_frames) && a.n_frames > 1 && isNum(a.fps) && a.fps > 0) return (a.n_frames - 1) / a.fps;
+  if (a?.tracked_xy?.length) return a.tracked_xy[a.tracked_xy.length - 1][0] || 5;
+  return 5;
+}
+
+function play() { clock.playing = true; clock.last = performance.now(); if (clock.t >= duration() - 1e-3) seek(0); }
+function pause() { clock.playing = false; for (const s of Object.values(sides)) if (!s.video.paused) s.video.pause(); }
+function togglePlay() { clock.playing ? pause() : play(); }
+function seek(t) {
+  const d = duration();
+  clock.t = Math.max(0, Math.min(d, t));
+  for (const s of Object.values(sides)) {
+    if (usable(s)) { try { s.video.currentTime = clock.t; } catch { /* ignore */ } }
+  }
+}
+function setRate(r) {
+  clock.rate = r;
+  for (const b of document.querySelectorAll("#rateSeg button")) b.classList.toggle("on", Number(b.dataset.rate) === r);
+}
+function setLoop(on) {
+  clock.loop = on;
+  $("#loopBtn").classList.toggle("on", on);
+  for (const s of Object.values(sides)) s.video.loop = on;
+}
+function fireEnded() {
+  const cb = clock.onEnded;
+  clock.onEnded = null;
+  if (cb) cb();
+}
+
+function tick(now) {
+  const dt = Math.min(0.5, Math.max(0, (now - clock.last) / 1000));
+  clock.last = now;
+  const d = duration();
+  const m = master();
+  if (m) {
+    if (m.playbackRate !== clock.rate) m.playbackRate = clock.rate;
+    if (clock.playing && m.paused && !m.ended && !m._pending) {
+      m._pending = true;
+      m.play().catch(() => {}).finally(() => { m._pending = false; });
+    } else if (!clock.playing && !m.paused) m.pause();
+    clock.t = m.currentTime;
+    if (m.ended && !clock.loop && clock.playing) { clock.playing = false; fireEnded(); }
+  } else if (clock.playing) {
+    clock.t += dt * clock.rate;
+    if (clock.t >= d) {
+      if (clock.loop) clock.t = 0;
+      else { clock.t = d; clock.playing = false; fireEnded(); }
+    }
+  }
+  // slave every other usable video to the master clock
+  for (const s of Object.values(sides)) {
+    const v = s.video;
+    if (v === m || !usable(s)) continue;
+    if (state.mode === "probe" && s.key === "R") { if (!v.paused) v.pause(); continue; }
+    if (v.playbackRate !== clock.rate) v.playbackRate = clock.rate;
+    if (Math.abs(v.currentTime - clock.t) > SYNC_TOL_S && !v.seeking) {
+      try { v.currentTime = Math.min(clock.t, (v.duration || clock.t)); } catch { /* ignore */ }
+    }
+    if (clock.playing && v.paused && !v.ended && !v._pending) {
+      v._pending = true;
+      v.play().catch(() => {}).finally(() => { v._pending = false; });
+    } else if (!clock.playing && !v.paused) v.pause();
+  }
+  // transport UI
+  $("#playBtn").classList.toggle("playing", clock.playing);
+  if (!clock.dragging) $("#scrubber").value = String(Math.round((clock.t / (d || 1)) * 1000));
+  $("#timecode").textContent = `${fmt(clock.t)} / ${fmt(d)} s`;
+  // overlays
+  if (state.tab === "console" && state.mode !== "empty") {
+    drawOverlay(sides.L, clock.t, now);
+    if (state.mode === "split") drawOverlay(sides.R, clock.t, now);
+  }
+  requestAnimationFrame(tick);
+}
+
+// ------------------------------------------------------------------ overlay drawing
+function displayRect(s) {
+  const w = s.wrap.clientWidth, hh = s.wrap.clientHeight;
+  const a = s.audit;
+  const vw = (isNum(a?.width) && a.width > 0) ? a.width : (s.video.videoWidth || 1248);
+  const vh = (isNum(a?.height) && a.height > 0) ? a.height : (s.video.videoHeight || 704);
+  const sc = Math.min(w / vw, hh / vh);
+  return { w, h: hh, sc, ox: (w - vw * sc) / 2, oy: (hh - vh * sc) / 2 };
+}
+
+function violationPoint(a) {
+  if (!a || a.status !== "VIOLATION") return null;
+  let tv = isNum(a.first_violation_s) ? a.first_violation_s
+    : isNum(a.first_violation_frame) ? a.first_violation_frame / (a.fps || 24) : null;
+  if (tv == null) return null;
+  const pts = a.tracked_xy || [];
+  let best = null, bd = Infinity;
+  for (const p of pts) {
+    if (!Array.isArray(p) || p.length < 3) continue;
+    const d = Math.abs(p[0] - tv);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return best ? { t: tv, x: best[1], y: best[2] } : null;
+}
+
+function drawOverlay(s, t, now) {
+  const c = s.canvas;
+  const dpr = window.devicePixelRatio || 1;
+  const r = displayRect(s);
+  if (!r.w || !r.h) return;
+  const W = Math.round(r.w * dpr), H = Math.round(r.h * dpr);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, r.w, r.h);
+  const a = s.audit;
+  if (!a) return;
+  const X = (x) => r.ox + x * r.sc, Y = (y) => r.oy + y * r.sc;
+  const color = statusInfo(a).color;
+  const k = Math.max(0.6, Math.min(1.4, r.w / 700)); // line weight scale
+
+  // law prediction (dashed)
+  const exp = (a.expected_xy || []).filter((p) => Array.isArray(p) && p.length >= 3);
+  if (state.showPredicted && exp.length > 1) {
+    ctx.save();
+    ctx.setLineDash([9 * k, 7 * k]);
+    ctx.lineWidth = 2 * k;
+    ctx.strokeStyle = "rgba(255,255,255,0.72)";
+    ctx.shadowColor = "rgba(0,0,0,0.8)";
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    exp.forEach((p, i) => (i ? ctx.lineTo(X(p[1]), Y(p[2])) : ctx.moveTo(X(p[1]), Y(p[2]))));
+    ctx.stroke();
+    // ghost ball at current time on the prediction
+    const ep = lastAtOrBefore(exp, t);
+    if (ep && t > exp[0][0]) {
+      ctx.setLineDash([]);
+      ctx.lineWidth = 1.5 * k;
+      ctx.beginPath();
+      ctx.arc(X(ep[1]), Y(ep[2]), 6 * k, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // measured arc (glowing polyline up to now)
+  const tr = (a.tracked_xy || []).filter((p) => Array.isArray(p) && p.length >= 3);
+  if (state.showMeasured && tr.length) {
+    const upto = tr.filter((p) => p[0] <= t + 1e-3);
+    if (upto.length) {
+      ctx.save();
+      ctx.lineJoin = "round"; ctx.lineCap = "round";
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 14;
+      ctx.lineWidth = 3.2 * k;
+      ctx.beginPath();
+      upto.forEach((p, i) => (i ? ctx.lineTo(X(p[1]), Y(p[2])) : ctx.moveTo(X(p[1]), Y(p[2]))));
+      ctx.stroke();
+      const cur = upto[upto.length - 1];
+      ctx.shadowBlur = 20;
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(X(cur[1]), Y(cur[2]), 6.5 * k, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#fff";
+      ctx.beginPath(); ctx.arc(X(cur[1]), Y(cur[2]), 6.5 * k, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // first violation marker
+  const vp = violationPoint(a);
+  const flashing = now < state.flashUntil;
+  if (vp && (t >= vp.t - 1e-3 || flashing)) {
+    const x = X(vp.x), y = Y(vp.y);
+    const pulse = flashing ? 1 + 0.35 * Math.abs(Math.sin((state.flashUntil - now) / 110)) : 1;
+    ctx.save();
+    ctx.strokeStyle = "#ff4d4d";
+    ctx.shadowColor = "#ff2d2d";
+    ctx.shadowBlur = flashing ? 26 : 12;
+    ctx.lineWidth = 3 * k;
+    ctx.beginPath(); ctx.arc(x, y, 18 * k * pulse, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 1.5 * k;
+    ctx.beginPath(); ctx.arc(x, y, 27 * k * pulse, 0, Math.PI * 2); ctx.stroke();
+    // label pill
+    const txt = `first violation t=${fmt(vp.t)}s`;
+    ctx.shadowBlur = 0;
+    ctx.font = `700 ${Math.round(13 * k + 1)}px ui-monospace, Consolas, monospace`;
+    const tw = ctx.measureText(txt).width;
+    const ph = 22 * k + 2, pw = tw + 16;
+    let lx = x + 30 * k, ly = y - 30 * k - ph;
+    if (lx + pw > r.w - 6) lx = x - 30 * k - pw;
+    if (ly < 6) ly = y + 30 * k;
+    ctx.fillStyle = "rgba(60,8,8,0.88)";
+    ctx.strokeStyle = "#ff4d4d";
+    ctx.lineWidth = 1.2;
+    roundRect(ctx, lx, ly, pw, ph, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#ffe0e0";
+    ctx.textBaseline = "middle";
+    ctx.fillText(txt, lx + 8, ly + ph / 2 + 1);
+    ctx.restore();
+  }
+}
+function lastAtOrBefore(pts, t) {
+  let r = null;
+  for (const p of pts) { if (p[0] <= t + 1e-3) r = p; else break; }
+  return r;
+}
+function roundRect(ctx, x, y, w, hh, rr) {
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + hh, rr);
+  ctx.arcTo(x + w, y + hh, x, y + hh, rr);
+  ctx.arcTo(x, y + hh, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+// ------------------------------------------------------------------ verifier gauge
+function renderVerifier(s) {
+  const a = s.audit;
+  const el = s.ver;
+  el.innerHTML = "";
+  s.faultSlot.innerHTML = "";
+  if (!a) { el.append(h("div", { class: "ver-empty" }, "No audit for this clip.")); return; }
+  const pp = a.primary_param || "";
+  const sym = paramSym(pp), unit = paramUnit(pp);
+  const exp = a.expected_params?.[pp];
+  const inconclusive = a.status === "INCONCLUSIVE";
+  const meas = inconclusive ? null : a.measured_params?.[pp];
+  const err = inconclusive ? null : signedErrPct(a);
+  const errOk = isNum(err) && Math.abs(err) <= TOL_PCT;
+
+  const nums = h("div", { class: "ver-nums" });
+  nums.innerHTML =
+    `<span class="lbl">Measured ${esc(sym)} =</span> <b style="color:${statusInfo(a).color}">${fmt(meas)}</b>${isNum(meas) ? " " + esc(unit) : ""}` +
+    `<span class="sep">|</span><span class="lbl">Expected</span> ${fmt(exp)}${isNum(exp) ? " " + esc(unit) : ""}` +
+    (isNum(err) ? `<span class="sep">|</span><span class="lbl">error</span> <span class="${errOk ? "err-ok" : "err-bad"}">${err >= 0 ? "+" : ""}${fmt(err, 1)}%</span>` : "");
+
+  const fi = faultInfo(a);
+  const fault = fi
+    ? h("span", { class: `fault fault-${fi.cls}`, "data-tip": fi.tip, tabindex: "0" }, h("span", { class: "fk" }, "FAULT"), fi.label)
+    : (a.status === "VERIFIED" ? h("span", { class: "fault fault-none", "data-tip": "Measured law matches the composed Physics Card within ±15 %." }, "NO FAULT") : h("span"));
+
+  s.faultSlot.append(fault);
+  el.append(nums);
+  const meterW = Math.max(280, Math.round(el.clientWidth || s.wrap.clientWidth || 600));
+  el.append(h("div", { class: "ver-meter", html: meterSvg(a, meas, exp, meterW) }));
+  if (inconclusive || (a.status === "VIOLATION" && a.violation_reason)) {
+    el.append(h("div", { class: "ver-reason" }, inconclusive ? h("b", {}, "Inconclusive: ") : "", a.violation_reason || (inconclusive ? "tracking or calibration failed" : "")));
+  } else {
+    const meta = [
+      isNum(a.fit_r2) ? `fit R² ${fmt(a.fit_r2, 3)}` : null,
+      isNum(a.detection_ratio) ? `detected ${Math.round(a.detection_ratio * 100)}%` : null,
+      isNum(a.px_per_meter) ? `${fmt(a.px_per_meter, 1)} px/m${a.calibration_method ? " (" + a.calibration_method + ")" : ""}` : null,
+      a.backend ? `${a.backend} · seed ${a.seed ?? "—"}` : null,
+    ].filter(Boolean).join("  ·  ");
+    el.append(h("div", { class: "ver-meta", style: "grid-column: 1 / -1" }, meta));
+  }
+}
+
+function meterSvg(a, meas, exp, W = 600) {
+  const isGrav = (a.primary_param || "").startsWith("g_") || a.law_type === "gravity";
+  const vals = [meas, exp, isGrav ? EARTH_G : null].filter((v) => isNum(v) && v > 0);
+  if (!vals.length) vals.push(1);
+  let lo = Math.min(...vals) / 2.2, hi = Math.max(...vals) * 2.2;
+  if (Math.log10(hi / lo) < 1.2) { const mid = Math.sqrt(lo * hi); lo = mid / 4; hi = mid * 4; }
+  const x0 = 8, x1 = W - 8;
+  const X = (v) => x0 + ((Math.log10(v) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo))) * (x1 - x0);
+  const clampX = (v) => Math.max(x0, Math.min(x1, X(v)));
+  let svg = `<svg viewBox="0 0 ${W} 40" width="${W}" height="40" aria-hidden="true">`;
+  svg += `<rect x="${x0}" y="14" width="${x1 - x0}" height="8" rx="4" fill="#1d2230"/>`;
+  // nice ticks
+  const nice = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100];
+  for (const v of nice) {
+    if (v < lo || v > hi) continue;
+    const x = X(v);
+    svg += `<line x1="${x}" x2="${x}" y1="24" y2="28" stroke="#3b4359" stroke-width="1"/>`;
+    svg += `<text x="${x}" y="38" fill="#646d82" font-size="10.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">${v}</text>`;
+  }
+  if (isNum(exp) && exp > 0) {
+    const bx0 = clampX(exp * (1 - TOL_PCT / 100)), bx1 = clampX(exp * (1 + TOL_PCT / 100));
+    svg += `<rect x="${bx0}" y="9" width="${Math.max(2, bx1 - bx0)}" height="18" rx="3" fill="rgba(45,212,191,0.28)" stroke="rgba(45,212,191,0.7)" stroke-width="1"/>`;
+    svg += `<line x1="${X(exp)}" x2="${X(exp)}" y1="6" y2="30" stroke="#e7eaf1" stroke-width="1.5"/>`;
+    svg += `<text x="${X(exp)}" y="5" fill="#9aa2b5" font-size="10.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">±15%</text>`;
+  }
+  if (isGrav && EARTH_G >= lo && EARTH_G <= hi) {
+    const x = X(EARTH_G);
+    svg += `<line x1="${x}" x2="${x}" y1="8" y2="28" stroke="#f5a524" stroke-width="1.5" stroke-dasharray="3 2"/>`;
+    svg += `<text x="${x}" y="5" fill="#f5a524" font-size="10.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">Earth 9.81</text>`;
+  }
+  if (isNum(meas) && meas > 0) {
+    const x = clampX(meas), c = statusInfo(a).color;
+    svg += `<circle cx="${x}" cy="18" r="9" fill="${c}" opacity="0.25"/>`;
+    svg += `<path d="M${x - 6} 6 L${x + 6} 6 L${x} 15 Z" fill="${c}"/>`;
+    svg += `<line x1="${x}" x2="${x}" y1="12" y2="25" stroke="${c}" stroke-width="3" stroke-linecap="round"/>`;
+  }
+  return svg + `</svg>`;
+}
+
+// ------------------------------------------------------------------ physics cards strip
+const LOCK_SVG = `<svg viewBox="0 0 12 12"><rect x="2" y="5" width="8" height="6" rx="1.2" fill="currentColor"/><path d="M4 5V3.6a2 2 0 0 1 4 0V5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
+
+function renderCard(el, card, key, opts = {}) {
+  el.className = "pcard";
+  el.innerHTML = "";
+  if (opts.hidden) {
+    el.classList.add("hidden-law");
+    el.append(
+      h("div", { class: "pcard-top" }, h("span", { class: "pcard-key" }, key), h("span", { class: "pcard-name" }, "? Hidden law — probe required")),
+      h("div", { class: "params" }, h("span", { class: "param" }, h("b", {}, "g"), "? m/s²"), h("span", { class: "param" }, h("b", {}, "e"), "?")),
+      h("div", { class: "pcard-foot" }, h("span", { class: "pcard-world" }, h("i", { style: `background:${worldColor("dome")}` }), "dome · unknown law")),
+    );
+    return;
+  }
+  if (!card) {
+    el.classList.add("empty");
+    el.append(h("div", { class: "pcard-top" }, h("span", { class: "pcard-key" }, key), h("span", { class: "pcard-name", style: "color:var(--dim)" }, opts.title || "Physics Card unavailable")),
+      h("div", { class: "pcard-foot" }, h("span", { class: "pcard-world" }, opts.placeholder || "No card yet")));
+    return;
+  }
+  const params = card.params || {};
+  el.append(
+    h("div", { class: "pcard-top" },
+      h("span", { class: "pcard-key" }, key),
+      h("span", { class: "pcard-name", title: card.notes || "" }, card.name || "Physics Card"),
+      card.frozen !== false ? h("span", { class: "lock", html: `${LOCK_SVG}FROZEN` }) : null),
+    h("div", { class: "params" }, orderedParams(params).map((k) => paramChip(k, params[k], k === "g_mps2" || k === "decel_mps2"))),
+    h("div", { class: "pcard-foot" },
+      h("span", { class: "pcard-world" }, h("i", { style: `background:${worldColor(card.source_world)}` }), `${card.source_world || "—"} · ${card.law_type || "—"}`),
+      h("span", {}, h("b", {}, "R² "), fmt(card.confidence_r2, 3)),
+      h("span", {}, h("b", {}, "px/m "), fmt(card.px_per_meter, 1)),
+      card.calibration_method ? h("span", { class: "calib" }, card.calibration_method) : null),
+  );
+  if (opts.revealed) el.classList.add("revealed");
+}
+
+function renderComposed(bundle, opts = {}) {
+  const el = $("#composedBadge");
+  const sc = scenarioById(bundle?.scenario_id) || currentScenario();
+  const c = bundle?.composed;
+  el.innerHTML = "";
+  el.classList.toggle("empty", !c || !!opts.locked);
+  if (!c || opts.locked) {
+    el.append(h("div", { class: "composed-kicker" }, "COMPOSED LAW"),
+      h("div", { class: "composed-title", style: "color:var(--dim)" }, opts.locked ? "Waiting for probe…" : (sc?.target?.title || "Not composed yet")),
+      h("div", { class: "params" }, h("span", { class: "param" }, opts.locked ? "law unknown" : "no grounded script")));
+    el.setAttribute("aria-expanded", "false");
+    $("#derivationPop").hidden = true;
+    return;
+  }
+  const exp = c.expected_params || {};
+  const params = c.params || {};
+  const chips = [];
+  for (const k of orderedParams(exp)) chips.push(paramChip(k, exp[k], true));
+  for (const k of ["launch_speed_mps", "launch_angle_deg", "restitution_e", "decel_mps2"]) {
+    if (k in params && !(k in exp)) chips.push(paramChip(k, params[k]));
+  }
+  el.append(
+    h("div", { class: "composed-kicker" }, h("span", {}, "COMPOSED LAW"), h("span", { class: "more" }, "derivation ▾")),
+    h("div", { class: "composed-title" }, sc?.target?.title || c.target_world || "Composed script"),
+    h("div", { class: "params" }, chips.slice(0, 5)),
+  );
+  // derivation popover
+  const pop = $("#derivationPop");
+  pop.innerHTML = "";
+  const tl = c.timeline || {};
+  pop.append(
+    h("h4", {}, "DERIVATION"),
+    (c.derivation || []).length ? h("ol", {}, (c.derivation || []).map((l) => h("li", {}, l))) : h("p", { class: "cap-prompt" }, "No derivation lines."),
+    h("h4", {}, "GROUNDED PAN 2 PROMPT"),
+    h("div", { class: "prompt" }, c.prompt || "—"),
+    Object.keys(tl).length ? h("h4", {}, "TIMELINE") : null,
+    Object.keys(tl).length ? h("div", { class: "kv" }, Object.entries(tl).map(([k, v]) => h("span", { class: "param" }, h("b", {}, k), fmt(v)))) : null,
+    h("div", { class: "pcard-foot", style: "margin-top:12px" }, `cards: ${(c.card_ids || []).join(" + ") || "—"}`),
+  );
+}
+
+function renderCards(bundle, opts = {}) {
+  const sc = scenarioById(bundle?.scenario_id) || currentScenario();
+  if (!bundle) {
+    renderCard($("#cardA"), null, "A", { title: sc?.sources?.[0]?.card_name || "Card A", placeholder: sc?.sources?.[0]?.label || "No card" });
+    renderCard($("#cardB"), null, "B", { title: sc?.sources?.[1]?.card_name || "Card B", placeholder: sc?.sources?.[1]?.label || "No card" });
+    renderComposed(null);
+    return;
+  }
+  if (bundle.kind === "mystery") {
+    renderCard($("#cardA"), bundle.strike_card, "A");
+    if (opts.hideProbe) renderCard($("#cardB"), null, "B", { hidden: true });
+    else renderCard($("#cardB"), bundle.probe_card, "B", { revealed: opts.revealed });
+    renderComposed(bundle, { locked: opts.hideProbe });
+  } else {
+    renderCard($("#cardA"), bundle.card_a, "A", { title: sc?.sources?.[0]?.card_name, placeholder: sc?.sources?.[0]?.label });
+    renderCard($("#cardB"), bundle.card_b, "B", { title: sc?.sources?.[1]?.card_name, placeholder: sc?.sources?.[1]?.label });
+    renderComposed(bundle);
+  }
+}
+
+function snapCards() {
+  const target = $("#composedBadge").getBoundingClientRect();
+  const tcx = target.left + target.width / 2;
+  for (const id of ["#cardA", "#cardB"]) {
+    const el = $(id);
+    const r = el.getBoundingClientRect();
+    el.style.setProperty("--dx", `${tcx - (r.left + r.width / 2)}px`);
+    el.classList.remove("snap");
+    void el.offsetWidth; // restart animation
+    el.classList.add("snap");
+  }
+  const cb = $("#composedBadge");
+  cb.classList.remove("snap");
+  void cb.offsetWidth;
+  cb.classList.add("snap");
+  setTimeout(() => { for (const id of ["#cardA", "#cardB", "#composedBadge"]) $(id).classList.remove("snap"); }, 900);
+}
+
+// ------------------------------------------------------------------ bottom bar: captions, export, meta
+function renderCaptions(bundle) {
+  const box = $("#captions");
+  box.innerHTML = "";
+  if (!bundle) { box.append(h("div", { class: "cap" }, "No bundle loaded.")); return; }
+  const items = [];
+  if (bundle.kind === "mystery" && bundle.probe) items.push(["CLIP 1 · PROBE", bundle.probe, ""]);
+  items.push([bundle.kind === "mystery" ? "VANILLA · BLIND SHOT" : "VANILLA PAN 2", bundle.vanilla, "vanilla"]);
+  items.push([bundle.kind === "mystery" ? "TRANSPLANTED · CHAINED SHOT" : "TRANSPLANTED PAN 2", bundle.transplanted, ""]);
+  for (const [title, a, cls] of items) {
+    const rs = a?.rewrite_status || "unknown";
+    box.append(h("div", { class: "cap" },
+      h("div", { class: "cap-head" }, h("h5", {}, title),
+        h("span", { class: `chip chip-sm ${rs === "ok" ? "chip-verified" : rs === "fallback_raw" ? "chip-violation" : "chip-inconclusive"}` }, `rewrite: ${rs}`)),
+      h("div", { class: "cap-label" }, "PAN 2 LLM CAPTION (timed script)"),
+      h("div", { class: `cap-caption ${cls}` }, a?.llm_caption || "—"),
+      h("div", { class: "cap-label" }, "PROMPT SENT"),
+      h("div", { class: "cap-prompt" }, a?.prompt || "—"),
+    ));
+  }
+}
+
+function renderExport(bundle) {
+  const btn = $("#exportBtn"), note = $("#exportNote");
+  const ok = !!(bundle && bundle.pair_exportable && bundle.pair_id);
+  btn.disabled = !ok;
+  const n = bundle?.pair_note || (bundle ? (ok ? "" : "Pair not exportable for this bundle.") : "Load or generate a bundle first.");
+  note.textContent = n;
+  note.title = n;
+  btn.title = ok ? `Download pan3_pair_${bundle.pair_id}.json` : n;
+}
+
+function renderMeta(bundle) {
+  const m = $("#bundleMeta");
+  if (!bundle) { m.textContent = ""; return; }
+  const when = bundle.created_at ? bundle.created_at.replace("T", " ").replace(/\+00:00$/, "Z") : "—";
+  m.textContent = `bundle seed ${bundle.seed ?? "—"} · ${bundle.backend || "—"} · ${when}`;
+  m.title = bundle.bundle_id || "";
+}
+
+async function exportPair() {
+  const b = state.bundle;
+  if (!b?.pair_exportable || !b.pair_id) return;
+  try {
+    let blob;
+    if (FIXTURES) {
+      const pair = {
+        pair_id: b.pair_id, created_at: b.created_at, scenario_id: b.scenario_id, backend: b.backend,
+        starting_image: null, composed_cards: [b.card_a || b.strike_card, b.card_b || b.probe_card].filter(Boolean),
+        seed: b.seed, vanilla_prompt: b.vanilla?.prompt || "", grounded_prompt: b.composed?.prompt || "",
+        rejected_clip: b.vanilla?.clip_url || "", verified_clip: b.transplanted?.clip_url || "",
+        rejected_run_id: b.vanilla?.run_id || "", verified_run_id: b.transplanted?.run_id || "",
+        rejected_status: b.vanilla?.status, verified_status: b.transplanted?.status,
+        violation_timestamp_s: b.vanilla?.first_violation_s ?? null, measured_vs_expected: {},
+        conditioning_note: "FIXTURE EXPORT (offline dev)",
+      };
+      blob = new Blob([JSON.stringify(pair, null, 2)], { type: "application/json" });
+    } else {
+      const res = await fetch(`/api/export-pair/${encodeURIComponent(b.pair_id)}`, { cache: "no-store" });
+      if (!res.ok) {
+        let d = `${res.status} ${res.statusText}`;
+        try { const j = await res.json(); if (j?.detail) d = j.detail; } catch { /* ignore */ }
+        throw new Error(d);
+      }
+      blob = await res.blob();
+    }
+    const url = URL.createObjectURL(blob);
+    const a = h("a", { href: url, download: `pan3_pair_${b.pair_id}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast(`Exported pan3_pair_${b.pair_id}.json`, "ok", 3000);
+  } catch (e) {
+    toast(`Export failed: ${e.message}`);
+  }
+}
+
+// ------------------------------------------------------------------ stage modes
+function setMode(mode) {
+  state.mode = mode;
+  fitSoon();
+  $("#emptyState").hidden = mode !== "empty";
+  $("#split").hidden = mode === "empty";
+  $("#transport").hidden = mode === "empty";
+  $("#split").classList.toggle("single", mode === "probe");
+  if (mode === "probe") {
+    setSide("R", null, "");
+    sides.R.video.pause();
+  }
+}
+
+function showSplit(bundle) {
+  const mystery = bundle.kind === "mystery";
+  setMode("split");
+  setSide("L", bundle.vanilla, mystery ? "VANILLA · BLIND SHOT" : "VANILLA PAN 2");
+  setSide("R", bundle.transplanted, mystery ? "TRANSPLANTED · CHAINED" : "TRANSPLANTED PAN 2");
+}
+
+function renderEmpty(sc, loading = false) {
+  setMode("empty");
+  const box = $("#emptyState");
+  box.innerHTML = "";
+  if (loading) {
+    box.append(h("div", { class: "spinner", style: "width:28px;height:28px;border-width:3px" }), h("p", {}, "Loading cached bundle…"));
+    return;
+  }
+  box.append(
+    h("div", { class: "tagline" }, sc?.tagline || ""),
+    h("h2", {}, sc?.title || "No scenario"),
+    h("p", {}, sc?.description || ""),
+    h("button", { class: "btn btn-primary btn-lg", onclick: () => runLive() }, "Generate"),
+    h("div", { class: "hint" }, `No cached run yet — this renders PAN 2 clips live (seed ${$("#seedInput").value}).`),
+  );
+}
+
+// ------------------------------------------------------------------ mystery story
+function setBanner(kind, bundle) {
+  const el = $("#mysteryBanner");
+  document.body.classList.toggle("has-banner", !!kind);
+  fitSoon();
+  if (!kind) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+  el.innerHTML = "";
+  el.classList.toggle("solved", kind === "solved");
+  const amb = bundle?.ambiguity || {};
+  const sc = currentScenario();
+  if (kind === "ambiguous" || kind === "probing") {
+    el.append(
+      h("div", { class: "mb-status" }, amb.status || "AMBIGUOUS — PROBE REQUIRED"),
+      h("div", { class: "mb-reason" }, amb.reason || sc?.description || "The world's physics are unknown; a probe clip must measure them first.",
+        kind === "probing" ? h("small", {}, "Step 1 / 2 — rendering a drop probe to measure the hidden law…") : null),
+      h("div", { class: "mb-actions" },
+        kind === "ambiguous" && bundle
+          ? h("button", { class: "btn btn-amber", onclick: () => runStory(state.bundle) }, "Run 2-Step Chained Probe → Shot") : null,
+        kind === "ambiguous" && bundle ? h("button", { class: "btn btn-ghost", onclick: () => finishStory(state.bundle, false) }, "Skip to result") : null,
+        kind === "probing" ? h("button", { class: "btn btn-ghost", onclick: () => fireEnded() }, "Skip ▸") : null,
+        kind === "ambiguous" && !bundle ? h("button", { class: "btn btn-amber", onclick: () => runLive() }, "Run 2-Step Chained Probe → Shot") : null),
+    );
+  } else {
+    const g = bundle?.probe_card?.params?.g_mps2;
+    const lf = bundle?.chain?.last_frame_url || bundle?.probe?.last_frame_url || "";
+    const thumb = h("div", { class: "thumb" }, "last_frame");
+    if (lf) {
+      const img = h("img", { src: lf, alt: "Clip 1 last frame" });
+      img.addEventListener("error", () => img.remove());
+      thumb.prepend(img);
+    }
+    el.append(
+      h("div", { class: "mb-status" }, "SOLVED"),
+      h("div", { class: "mb-reason" }, `Hidden law identified: g = ${fmt(g)} m/s²`,
+        h("small", {}, bundle?.chain?.starting_frame_uploaded === false ? "Chained shot rendered (starting frame upload not confirmed)." : "The shot is scripted with the measured law and rendered from the probe's final frame.")),
+      h("div", { class: "chain-thumb" }, thumb, h("div", {}, h("b", {}, "Clip 2 chained"), h("br"), "from Clip 1 last_frame.png")),
+      h("div", { class: "mb-actions" }, h("button", { class: "btn btn-ghost", onclick: () => runStory(state.bundle) }, "Replay story")),
+    );
+  }
+}
+
+function showReveal(card) {
+  const el = $("#reveal");
+  const g = card?.params?.g_mps2;
+  el.innerHTML = "";
+  el.append(h("div", { class: "reveal-card" },
+    h("div", { class: "reveal-kicker" }, "LAW IDENTIFIED"),
+    h("div", { class: "reveal-big" }, isNum(g) ? `g = ${fmt(g)} m/s²` : "law extracted"),
+    h("div", { class: "reveal-sub" }, `${card?.name || "Physics Card"} · ${card?.source_world || "dome"} · R² ${fmt(card?.confidence_r2, 3)} · frozen`),
+    h("div", { class: "params" }, orderedParams(card?.params || {}).map((k) => paramChip(k, card.params[k], k === "g_mps2"))),
+  ));
+  el.hidden = false;
+}
+const hideReveal = () => { $("#reveal").hidden = true; };
+
+function enterMysteryReady(bundle) {
+  state.story.token++;
+  state.story.phase = "ready";
+  hideReveal();
+  setBanner("ambiguous", bundle);
+  renderCards(bundle, { hideProbe: true });
+  setMode("probe");
+  setSide("L", bundle?.probe || null, "CLIP 1 · PROBE DROP");
+  pause();
+  seek(0);
+}
+
+async function runStory(bundle) {
+  if (!bundle) return;
+  const token = ++state.story.token;
+  const alive = () => token === state.story.token && state.scenarioId === bundle.scenario_id;
+  hideReveal();
+  // (a) probe clip full width
+  state.story.phase = "probe";
+  setBanner("probing", bundle);
+  renderCards(bundle, { hideProbe: true });
+  setMode("probe");
+  setSide("L", bundle.probe, "CLIP 1 · PROBE DROP");
+  setLoop(false);
+  seek(0);
+  await new Promise((resolve) => { clock.onEnded = resolve; play(); });
+  if (!alive()) return;
+  pause();
+  // (b) reveal the extracted card
+  state.story.phase = "reveal";
+  showReveal(bundle.probe_card);
+  renderCards(bundle, { revealed: true });
+  await sleep(2300);
+  if (!alive()) return;
+  // (c) solved + chain thumbnail
+  state.story.phase = "solved";
+  setBanner("solved", bundle);
+  hideReveal();
+  await sleep(500);
+  if (!alive()) return;
+  finishStory(bundle, true);
+}
+
+function finishStory(bundle, animate) {
+  if (!bundle) return;
+  state.story.token++;
+  state.story.phase = "done";
+  clock.onEnded = null;
+  hideReveal();
+  setBanner("solved", bundle);
+  renderCards(bundle, {});
+  showSplit(bundle);
+  setLoop(true);
+  seek(0);
+  if (animate) { snapCards(); setTimeout(play, 450); }
+}
+
+// ------------------------------------------------------------------ bundle loading
+function loadBundle(bundle, { animate = true, story = false } = {}) {
+  state.bundle = bundle;
+  fitSoon();
+  if (bundle?.scenario_id) state.bundles.set(bundle.scenario_id, bundle);
+  renderExport(bundle);
+  renderMeta(bundle);
+  renderCaptions(bundle);
+  if (bundle?.seed != null) $("#seedInput").value = bundle.seed;
+  if (bundle?.kind === "mystery") {
+    if (story) { runStory(bundle); return; }
+    enterMysteryReady(bundle);
+    return;
+  }
+  state.story.token++;
+  setBanner(null);
+  hideReveal();
+  renderCards(bundle);
+  showSplit(bundle);
+  setLoop(true);
+  pause();
+  seek(0);
+  if (animate) requestAnimationFrame(() => snapCards());
+}
+
+async function selectScenario(id) {
+  if (!scenarioById(id)) return;
+  state.scenarioId = id;
+  state.story.token++;
+  window.scrollTo(0, 0);
+  clock.onEnded = null;
+  for (const b of document.querySelectorAll("#scenarioSeg button")) b.classList.toggle("active", b.dataset.id === id);
+  const sc = scenarioById(id);
+  $("#derivationPop").hidden = true;
+  $("#composedBadge").setAttribute("aria-expanded", "false");
+  const cached = state.bundles.get(id);
+  if (cached) loadBundle(cached, { animate: true });
+  else {
+    state.bundle = null;
+    renderCards(null);
+    renderExport(null);
+    renderMeta(null);
+    renderCaptions(null);
+    setBanner(sc.kind === "mystery" ? "ambiguous" : null, null);
+    renderEmpty(sc, true);
+  }
+  try {
+    const b = await api(`/api/scenario/${encodeURIComponent(id)}/latest`);
+    if (state.scenarioId !== id) return;
+    if (!cached || cached.bundle_id !== b?.bundle_id) loadBundle(b, { animate: true });
+  } catch (e) {
+    if (state.scenarioId !== id) return;
+    if (e.status === 404) {
+      if (!cached) {
+        if (sc.kind === "mystery") { setBanner("ambiguous", null); renderCards(null); renderCard($("#cardB"), null, "B", { hidden: true }); }
+        renderEmpty(sc);
+      }
+    } else {
+      toast(`Could not load ${sc.title}: ${e.message}`);
+      if (!cached) renderEmpty(sc);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ jobs
+function renderJob(title, job, err) {
+  const p = $("#jobPanel");
+  p.hidden = false;
+  p.innerHTML = "";
+  const st = job?.status || "running";
+  const head = h("div", { class: "job-head" },
+    st === "running" ? h("div", { class: "spinner" }) : h("span", { class: `chip chip-sm ${st === "done" ? "chip-verified" : "chip-violation"}` }, st.toUpperCase()),
+    h("h4", {}, title),
+    st !== "running" ? h("button", { class: "x", title: "Close", onclick: () => { p.hidden = true; } }, "×") : null);
+  const steps = h("ul", { class: "job-steps" }, (job?.steps || []).map((s) =>
+    h("li", { class: s.status },
+      s.status === "running" ? h("div", { class: "spinner" }) : h("span", { class: "ic" }, s.status === "done" ? "✓" : s.status === "error" ? "!" : ""),
+      h("div", {}, s.name, s.detail ? h("span", { class: "detail" }, s.detail) : null))));
+  p.append(head, (job?.steps || []).length ? steps : h("div", { class: "job-foot" }, "Waiting for the backend…"));
+  if (job?.error || err) p.append(h("div", { class: "job-err" }, job?.error || err));
+  if (job?.job_id) p.append(h("div", { class: "job-foot" }, `job ${job.job_id}`));
+}
+
+async function pollJob(jobId, title) {
+  let misses = 0;
+  for (;;) {
+    let job;
+    try {
+      job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      misses = 0;
+    } catch (e) {
+      misses++;
+      renderJob(title, { job_id: jobId, status: "running", steps: [] }, `poll failed (${misses}): ${e.message}`);
+      if (misses >= 5 || e.status === 404) throw e;
+      await sleep(1000);
+      continue;
+    }
+    renderJob(title, job);
+    if (job.status === "done") return job;
+    if (job.status === "error") { const err = new ApiError(500, job.error || "job failed"); err.job = job; throw err; }
+    await sleep(1000);
+  }
+}
+
+function setRunning(on) {
+  state.jobRunning = on;
+  $("#runBtn").disabled = on;
+  $("#runBtn").textContent = on ? "Running…" : "Run Live";
+  const bb = $("#benchRunBtn");
+  if (bb) { bb.disabled = on; bb.textContent = on ? "Running…" : "Run benchmark"; }
+}
+
+async function runLive() {
+  if (state.jobRunning) return;
+  const sc = currentScenario();
+  if (!sc) return;
+  const seed = Math.max(0, parseInt($("#seedInput").value, 10) || sc.default_seed || 1000);
+  const reuse = !$("#reprobeChk").checked;
+  const mystery = sc.kind === "mystery";
+  const title = `${mystery ? "Chained probe → shot" : "Compare"} · ${sc.title} · seed ${seed}${reuse ? "" : " · re-probe"}`;
+  setRunning(true);
+  renderJob(title, { status: "running", steps: [] });
+  if (mystery) { setBanner("probing", state.bundle); }
+  try {
+    const { job_id } = mystery
+      ? await api("/api/run-mystery-chain", { method: "POST", body: { seed, reuse_cards: reuse } })
+      : await api("/api/run-compare", { method: "POST", body: { scenario_id: sc.id, seed, reuse_cards: reuse } });
+    if (!job_id) throw new ApiError(500, "backend returned no job_id");
+    const job = await pollJob(job_id, title);
+    if (!job.result) throw new ApiError(500, "job finished without a result");
+    if (state.scenarioId === sc.id) loadBundle(job.result, { animate: true, story: mystery });
+    else state.bundles.set(sc.id, job.result);
+    toast(`${sc.title}: run complete`, "ok", 3000);
+    setTimeout(() => { if (!state.jobRunning) $("#jobPanel").hidden = true; }, 4000);
+  } catch (e) {
+    toast(`Run failed: ${e.message}`);
+    renderJob(title, e.job || { status: "error", steps: [] }, e.job ? null : e.message);
+    if (mystery && state.scenarioId === sc.id) setBanner("ambiguous", state.bundle);
+  } finally {
+    setRunning(false);
+  }
+}
+
+// ------------------------------------------------------------------ freeze first violation
+function freezeViolation() {
+  if (state.mode === "empty") return;
+  const candidates = state.mode === "probe" ? [sides.L.audit] : [sides.L.audit, sides.R.audit];
+  let tv = null;
+  for (const a of candidates) {
+    if (!a || a.status !== "VIOLATION") continue;
+    const t = isNum(a.first_violation_s) ? a.first_violation_s : isNum(a.first_violation_frame) ? a.first_violation_frame / (a.fps || 24) : null;
+    if (t != null) { tv = t; break; }
+  }
+  if (tv == null) { toast("No violation detected in either clip — nothing to freeze.", "info", 3000); return; }
+  pause();
+  seek(tv);
+  state.flashUntil = performance.now() + 1800;
+}
+
+// ------------------------------------------------------------------ benchmark tab
+async function showTab(tab) {
+  state.tab = tab;
+  for (const b of document.querySelectorAll(".tab")) b.classList.toggle("active", b.dataset.tab === tab);
+  $("#consoleView").hidden = tab !== "console";
+  $("#benchView").hidden = tab !== "benchmark";
+  if (tab === "benchmark") { pause(); await loadBenchmark(); }
+  else fitSoon();
+}
+
+async function loadBenchmark() {
+  const v = $("#benchView");
+  if (!state.benchmark) { v.innerHTML = ""; v.append(benchHead(null), h("div", { class: "empty-state" }, h("div", { class: "spinner" }), h("p", {}, "Loading benchmark…"))); }
+  try {
+    state.benchmark = await api("/api/benchmark");
+    renderBenchmark(state.benchmark);
+  } catch (e) {
+    v.innerHTML = "";
+    if (e.status === 404) {
+      v.append(benchHead(null), h("div", { class: "empty-state" },
+        h("h2", {}, "No benchmark yet"),
+        h("p", {}, "Run every scenario across its benchmark seeds, vanilla vs transplanted, and score each clip with the physics verifier."),
+        h("button", { class: "btn btn-primary btn-lg", onclick: runBenchmark }, "Run benchmark")));
+    } else {
+      toast(`Benchmark: ${e.message}`);
+      v.append(benchHead(null), h("div", { class: "empty-state" }, h("h2", {}, "Benchmark unavailable"), h("p", {}, e.message)));
+    }
+  }
+}
+
+function benchHead(b) {
+  return h("div", { class: "bench-head" },
+    h("div", {}, h("h2", {}, "Verifier Benchmark"),
+      h("div", { class: "sub" }, b ? `backend ${b.backend || "—"} · ${String(b.created_at || "").replace("T", " ")} · ${(b.rows || []).length} clips` : "vanilla vs transplanted, scored by the physics verifier")),
+    h("div", { class: "spacer" }),
+    h("button", { class: "btn btn-primary", id: "benchRunBtn", onclick: runBenchmark, disabled: state.jobRunning }, state.jobRunning ? "Running…" : "Run benchmark"));
+}
+
+function renderBenchmark(b) {
+  const v = $("#benchView");
+  v.innerHTML = "";
+  v.append(benchHead(b));
+  const note = b.note || (b.backend === "mock" ? "SYNTHETIC — mock renderer" : "");
+  if (note) v.append(h("div", { class: `note-banner ${/synthetic|mock/i.test(note) || b.backend === "mock" ? "amber" : ""}` }, note));
+  const arms = b.arms || {};
+  const maxErr = Math.max(1, ...Object.values(arms).map((a) => (isNum(a?.mean_error_pct) ? a.mean_error_pct : 0)));
+  const armBox = h("div", { class: "arms" });
+  for (const key of ["vanilla", "transplanted"]) {
+    const a = arms[key];
+    const box = h("div", { class: `arm ${key}` }, h("h3", {}, key === "vanilla" ? "VANILLA PAN 2" : "TRANSPLANTED PAN 2", h("small", {}, a ? `n = ${a.n}` : "no data")));
+    if (a) {
+      box.append(h("div", { class: "stack", title: "verified / violation / inconclusive" },
+        h("div", { class: "bg-verified", style: `width:${a.pct_verified || 0}%` }),
+        h("div", { class: "bg-violation", style: `width:${a.pct_violation || 0}%` }),
+        h("div", { class: "bg-inconclusive", style: `width:${a.pct_inconclusive || 0}%` })));
+      const row = (lbl, val, pct, cls, txt) => h("div", { class: "metric-row" },
+        h("span", { class: "lbl" }, lbl), h("div", { class: "bar" }, h("i", { class: cls, style: `width:${Math.max(0, Math.min(100, pct || 0))}%` })),
+        h("span", { class: "val" }, txt ?? (isNum(val) ? `${fmt(val, 1)}%` : "—")));
+      box.append(
+        row("% verified", a.pct_verified, a.pct_verified, "bg-verified"),
+        row("% violation", a.pct_violation, a.pct_violation, "bg-violation"),
+        row("% inconclusive", a.pct_inconclusive, a.pct_inconclusive, "bg-inconclusive"),
+        row("mean error", a.mean_error_pct, isNum(a.mean_error_pct) ? (a.mean_error_pct / maxErr) * 100 : 0, "bg-error", isNum(a.mean_error_pct) ? `${fmt(a.mean_error_pct, 1)}%` : "—"));
+    }
+    armBox.append(box);
+  }
+  v.append(armBox);
+  const rows = b.rows || [];
+  const tbody = h("tbody", {}, rows.map((r) => {
+    const si = statusInfo({ status: r.status, earth_prior_drift: false });
+    const fi = faultInfo({ fault_source: r.fault_source });
+    const sym = paramSym(r.primary_param), unit = paramUnit(r.primary_param);
+    let err = r.physics_error_pct;
+    if (isNum(r.measured) && isNum(r.expected) && r.expected !== 0) err = ((r.measured - r.expected) / r.expected) * 100;
+    return h("tr", {},
+      h("td", {}, scenarioById(r.scenario_id)?.title || r.scenario_id),
+      h("td", { class: "num" }, r.seed ?? "—"),
+      h("td", {}, h("span", { class: `arm-tag ${r.arm}` }, String(r.arm || "").toUpperCase())),
+      h("td", {}, h("span", { class: `chip chip-sm chip-${si.cls}` }, si.label)),
+      h("td", { class: "num" }, r.status === "INCONCLUSIVE" ? "—" : `${sym} ${fmt(r.measured)}`),
+      h("td", { class: "num" }, `${fmt(r.expected)} ${unit}`),
+      h("td", { class: "num", style: `color:${isNum(err) ? (Math.abs(err) <= TOL_PCT ? "var(--accent)" : "var(--red)") : "var(--dim)"}` },
+        r.status === "INCONCLUSIVE" || !isNum(err) ? "—" : `${err >= 0 ? "+" : ""}${fmt(err, 1)}%`),
+      h("td", {}, fi ? h("span", { class: `fault fault-${fi.cls}`, "data-tip": fi.tip }, fi.label) : h("span", { style: "color:var(--dim)" }, "—")));
+  }));
+  v.append(h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["Scenario", "Seed", "Arm", "Status", "Measured", "Expected", "Error", "Fault"].map((t, i) =>
+      h("th", { class: [1, 4, 5, 6].includes(i) ? "num" : "" }, t)))),
+    tbody)));
+}
+
+async function runBenchmark() {
+  if (state.jobRunning) return;
+  const title = "Benchmark · all scenarios";
+  setRunning(true);
+  renderJob(title, { status: "running", steps: [] });
+  try {
+    const { job_id } = await api("/api/benchmark/run", { method: "POST", body: {} });
+    if (!job_id) throw new ApiError(500, "backend returned no job_id");
+    const job = await pollJob(job_id, title);
+    if (job.result) { state.benchmark = job.result; if (state.tab === "benchmark") renderBenchmark(job.result); }
+    else if (state.tab === "benchmark") await loadBenchmark();
+    toast("Benchmark complete", "ok", 3000);
+  } catch (e) {
+    toast(`Benchmark failed: ${e.message}`);
+    renderJob(title, e.job || { status: "error", steps: [] }, e.job ? null : e.message);
+  } finally {
+    setRunning(false);
+  }
+}
+
+// ------------------------------------------------------------------ top bar
+function renderScenarioSeg() {
+  const seg = $("#scenarioSeg");
+  seg.innerHTML = "";
+  state.scenarios.forEach((s, i) => {
+    seg.append(h("button", { "data-id": s.id, title: s.tagline || s.title, onclick: () => { showTab("console"); selectScenario(s.id); } },
+      h("span", { class: `dot ${s.has_cache ? "cached" : ""}`, title: s.has_cache ? "cached run available" : "no cached run" }),
+      s.title, h("span", { class: "kbd" }, String(i + 1))));
+  });
+}
+
+async function loadHealth() {
+  const b = $("#backendBadge");
+  try {
+    const hl = await api("/api/health");
+    state.health = hl;
+    if (hl?.backend === "reactor") { b.className = "badge badge-green"; b.textContent = "LIVE FASTPAN2"; }
+    else { b.className = "badge badge-amber"; b.textContent = "MOCK · SYNTHETIC"; }
+    b.title = `backend ${hl?.backend ?? "?"} · reactor configured: ${hl?.reactor_configured ? "yes" : "no"} · v${hl?.version ?? "?"}`;
+  } catch (e) {
+    b.className = "badge badge-red";
+    b.textContent = "BACKEND OFFLINE";
+    toast(`Health check failed: ${e.message}`);
+  }
+}
+
+// ------------------------------------------------------------------ wiring
+function wire() {
+  $("#playBtn").addEventListener("click", togglePlay);
+  const scr = $("#scrubber");
+  scr.addEventListener("input", () => { clock.dragging = true; seek((Number(scr.value) / 1000) * duration()); });
+  scr.addEventListener("change", () => { clock.dragging = false; });
+  scr.addEventListener("pointerup", () => { clock.dragging = false; });
+  for (const b of document.querySelectorAll("#rateSeg button")) b.addEventListener("click", () => setRate(Number(b.dataset.rate)));
+  $("#loopBtn").addEventListener("click", () => setLoop(!clock.loop));
+  $("#tglMeasured").addEventListener("click", (e) => { state.showMeasured = !state.showMeasured; e.currentTarget.classList.toggle("on", state.showMeasured); });
+  $("#tglPredicted").addEventListener("click", (e) => { state.showPredicted = !state.showPredicted; e.currentTarget.classList.toggle("on", state.showPredicted); });
+  $("#freezeBtn").addEventListener("click", freezeViolation);
+  $("#exportBtn").addEventListener("click", exportPair);
+  $("#runBtn").addEventListener("click", runLive);
+  $("#captionBtn").addEventListener("click", (e) => {
+    const box = $("#captions");
+    box.hidden = !box.hidden;
+    e.currentTarget.setAttribute("aria-expanded", String(!box.hidden));
+    if (!box.hidden) box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+  $("#composedBadge").addEventListener("click", (e) => {
+    if (!state.bundle?.composed || $("#composedBadge").classList.contains("empty")) return;
+    const pop = $("#derivationPop");
+    pop.hidden = !pop.hidden;
+    e.currentTarget.setAttribute("aria-expanded", String(!pop.hidden));
+  });
+  document.addEventListener("click", (e) => {
+    const pop = $("#derivationPop");
+    if (!pop.hidden && !pop.contains(e.target) && !$("#composedBadge").contains(e.target)) {
+      pop.hidden = true;
+      $("#composedBadge").setAttribute("aria-expanded", "false");
+    }
+  });
+  for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => showTab(t.dataset.tab));
+
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape") { $("#derivationPop").hidden = true; $("#composedBadge").setAttribute("aria-expanded", "false"); return; }
+    if (["1", "2", "3"].includes(e.key)) {
+      const s = state.scenarios[Number(e.key) - 1];
+      if (s) { showTab("console"); selectScenario(s.id); }
+      return;
+    }
+    if (state.tab !== "console") return;
+    if (e.code === "Space" || e.key === " ") { e.preventDefault(); togglePlay(); }
+    else if (e.key === "f" || e.key === "F") { e.preventDefault(); freezeViolation(); }
+    else if (e.key === "ArrowRight" && !clock.playing) { e.preventDefault(); seek(clock.t + FRAME_S); }
+    else if (e.key === "ArrowLeft" && !clock.playing) { e.preventDefault(); seek(clock.t - FRAME_S); }
+  });
+}
+
+// Size the videos so the whole console fits the viewport (projector: no scrolling).
+function fitStage() {
+  if (state.tab !== "console" || state.mode === "empty") return;
+  const wrap = sides.L.wrap;
+  const hv = wrap.getBoundingClientRect().height;
+  if (!hv) return;
+  const cap = $("#captions");
+  const capH = cap.hidden ? 0 : cap.getBoundingClientRect().height + 9;
+  const nonVideo = document.documentElement.scrollHeight - hv - capH;
+  const avail = Math.floor(window.innerHeight - nonVideo - 2);
+  document.documentElement.style.setProperty("--video-h", `${Math.max(200, avail)}px`);
+}
+const fitSoon = () => requestAnimationFrame(() => { fitStage(); requestAnimationFrame(fitStage); });
+
+let resizeTimer = 0;
+window.addEventListener("resize", () => {
+  fitSoon();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { for (const sd of Object.values(sides)) renderVerifier(sd); }, 120);
+});
+
+async function init() {
+  wire();
+  requestAnimationFrame(tick);
+  if (FIXTURES) toast("Offline fixture mode (?fixtures=1) — no API calls", "info", 3500);
+  loadHealth();
+  try {
+    const list = await api("/api/scenarios");
+    state.scenarios = Array.isArray(list) ? list : [];
+  } catch (e) {
+    toast(`Could not load scenarios: ${e.message}`);
+    state.scenarios = [];
+  }
+  renderScenarioSeg();
+  if (!state.scenarios.length) {
+    renderCards(null);
+    setMode("empty");
+    $("#emptyState").innerHTML = "";
+    $("#emptyState").append(h("h2", {}, "No scenarios"), h("p", {}, "The backend returned no scenarios. Is the server running?"),
+      h("button", { class: "btn btn-primary btn-lg", onclick: () => location.reload() }, "Retry"));
+    return;
+  }
+  const first = state.scenarios.find((s) => s.has_cache) || state.scenarios[0];
+  const want = new URLSearchParams(location.search).get("scenario");
+  await selectScenario(scenarioById(want) ? want : first.id);
+}
+
+// Offline-dev hook only (?fixtures=1): lets a tester load a bundle by hand from the console.
+if (FIXTURES) window.__ptc = { state, sides, clock, loadBundle };
+
+init();
