@@ -154,6 +154,14 @@ def sample_ball_hsv(video_path: str, t_s: float, x: float, y: float, radius_px: 
     return lo, hi, info
 
 
+# Tracker default colour band. Wider than the mock's BALL_HSV_LO..HI: real PAN 2 renders the
+# "neon-orange" ball as red-orange (H ~0-12, i.e. it wraps through red at 180), and with the narrow
+# band only a few pixels of the gold astronaut visor (H ~19, V ~130) survive. The wrap is handled by
+# _hsv_mask (lo H > hi H). Verified on the first live FastPAN2 Moon Drop clip, 2026-12-13.
+TRACK_HSV_LO = (172, 150, 150)
+TRACK_HSV_HI = (22, 255, 255)
+
+
 def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float, kernel: np.ndarray,
                  prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -190,7 +198,7 @@ def _detect_ball(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r: float
     return (float(best[0]), float(best[1]), float(best[2]))
 
 
-def track_ball(video_path: str, hsv_lo=BALL_HSV_LO, hsv_hi=BALL_HSV_HI, min_radius_px: float = 4.0) -> Track:
+def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_radius_px: float = 4.0) -> Track:
     """Per-frame neon-ball detection. points[i] = (x_px, y_px, radius_px) or None."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -790,9 +798,34 @@ def _calibrate(video_path: str, track: Track, spec: CalibrationSpec, seg: Option
         ppm, why = None, f"unknown calibration method {spec.method!r}"
     if ppm is not None:
         return ppm, spec.method
+    if spec.ball_diameter_m:
+        ppm2, how = _ball_size_ppm(track, spec.ball_diameter_m)
+        if ppm2 is not None:
+            return ppm2, how  # e.g. "ball size (25 cm = 63 px)"
+        why = f"{why}; {how}"
     if spec.allow_hint_fallback and hint:
         return hint, f"fixed (fallback: {why})"
     return None, why
+
+
+BALL_SIZE_MIN_R_PX = 8.0  # below this, +-1 px of edge error is > 12 % of the scale
+
+
+def _ball_size_ppm(track: Track, diameter_m: float) -> tuple[Optional[float], str]:
+    """px_per_meter from the ball's own apparent size (median detected radius over the clip).
+
+    The median is dominated by the frames where the ball is slow or resting, so motion blur barely moves it.
+    """
+    if diameter_m <= 0:
+        return None, "ball-size calibration needs a positive diameter"
+    radii = [p[2] for p in track.points if p is not None]
+    if len(radii) < MIN_DETECTIONS:
+        return None, f"ball-size calibration: ball seen in only {len(radii)} frames"
+    r = float(np.median(radii))
+    if r < BALL_SIZE_MIN_R_PX:
+        return None, f"ball too small to use as a scale (radius {r:.1f} px < {BALL_SIZE_MIN_R_PX:.0f} px)"
+    d_px = 2.0 * r
+    return d_px / diameter_m, f"ball size ({diameter_m * 100:.0f} cm = {d_px:.0f} px)"
 
 
 def _drop_height_ppm(seg: _Seg, ref_m: Optional[float]) -> tuple[Optional[float], str]:
@@ -805,7 +838,17 @@ def _drop_height_ppm(seg: _Seg, ref_m: Optional[float]) -> tuple[Optional[float]
     h = seg.y_c - float(seg.rest[1])
     if h < 10:
         return None, f"drop height too small ({h:.1f} px)"
+    # A drop must leave the hand at ~zero speed. A toss (seen live: PAN 2 flicked the probe ball up and
+    # sideways) still has rest frames and a contact, but rest-to-ground is no longer the stated drop height.
+    if seg.launch is not None and seg.pre_fit is not None and seg.pre_fit[0] > 0:
+        v0 = math.hypot(seg.launch["vx"], seg.launch["vy"])
+        v_imp = math.sqrt(2.0 * 2.0 * float(seg.pre_fit[0]) * h)
+        if v0 > DROP_MAX_LAUNCH_FRAC * v_imp:
+            return None, (f"ball was thrown, not dropped (launch speed {v0 / v_imp:.0%} of impact speed)")
     return h / ref_m, "drop_height"
+
+
+DROP_MAX_LAUNCH_FRAC = 0.15
 
 
 def calibrate(video_path: str, track: Track, spec: CalibrationSpec) -> tuple[Optional[float], str]:
@@ -1010,7 +1053,7 @@ def audit_rollout(video: VideoResult, expected_params: dict[str, float], law_typ
 
     hsv_lo/hsv_hi override the default neon-orange range (set by the UI's click-the-ball picker).
     """
-    track = track_ball(video.video_path, hsv_lo or BALL_HSV_LO, hsv_hi or BALL_HSV_HI)
+    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI)
     i0, i1 = _window_indices(track, analysis_window_s)
     tw = _windowed(track, i0, i1) if analysis_window_s else track
     m = _measure(video.video_path, tw, calibration, law_type) if track.n_frames else None
@@ -1022,7 +1065,7 @@ def extract_card(video: VideoResult, source: SourceSpec, card_id: str, scenario_
                  hsv_lo=None, hsv_hi=None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
     """Measure a source clip's law. Returns (card or None if INCONCLUSIVE, probe audit)."""
     cal = source.calibration
-    track = track_ball(video.video_path, hsv_lo or BALL_HSV_LO, hsv_hi or BALL_HSV_HI)
+    track = track_ball(video.video_path, hsv_lo or TRACK_HSV_LO, hsv_hi or TRACK_HSV_HI)
     window = source.analysis_window_s
     i0, i1 = _window_indices(track, window)
     tw = _windowed(track, i0, i1) if window else track

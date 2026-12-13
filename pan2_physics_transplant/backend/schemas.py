@@ -25,6 +25,9 @@ class CalibrationSpec(BaseModel):
                   the stationary pre-release frames to the first ground contact (ref_m = center travel)
     fixed       : px_per_meter = px_per_meter_hint (scale bar in frame, or inherited from a probe)
     For flagstick/drop_height, px_per_meter_hint is a fallback ONLY if allow_hint_fallback is True.
+    ball_diameter_m : if set and the primary method fails, px_per_meter = ball diameter in px / this
+                  (real PAN 2 clips often toss instead of drop, or omit the flagstick; the prompt states
+                  the ball size, so the ball itself is the scale reference). Tried before the hint.
     """
     method: Literal["flagstick", "drop_height", "fixed"]
     ref_m: Optional[float] = None
@@ -32,6 +35,7 @@ class CalibrationSpec(BaseModel):
     allow_hint_fallback: bool = False
     view: View = "side"
     label: Optional[str] = None     # display name for a fixed calibration, e.g. "manual (2-point, 2.00 m)"
+    ball_diameter_m: Optional[float] = None  # ball-size fallback scale (see docstring)
 
 
 class SourceSpec(BaseModel):

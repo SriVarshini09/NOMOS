@@ -12,6 +12,11 @@ from .schemas import CalibrationSpec, Scenario, SourceSpec, TargetSpec
 _ICE_PUTT = SCENES["ice_putt"]
 _DOME_SHOT = SCENES["dome_shot"]
 
+# Probe balls are 25 cm across, stated in the prompt. When PAN 2 does not stage a clean drop from rest,
+# the ball itself is the scale reference (CalibrationSpec.ball_diameter_m). The first live Moon Drop
+# rendered a ~25 cm sphere at ~250 px/m even without being told.
+PROBE_BALL_DIAMETER_M = 0.25
+
 # ------------------------------------------------------------------ shared sources
 EARTH_GOLF_SOURCE = SourceSpec(
     key="A",
@@ -63,12 +68,13 @@ LUNAR_GOLF = Scenario(
             law_type="gravity",
             card_name="Gravity Card",
             calibration=CalibrationSpec(method="drop_height", ref_m=1.5, px_per_meter_hint=250.0,
-                                        view="side"),
+                                        view="side", ball_diameter_m=PROBE_BALL_DIAMETER_M),
             reference_params={"g_mps2": 1.62},
             primary_param="g_mps2",
             prompt=(
                 "Static wide-angle tripod camera on the lunar surface, zero camera movement. 0.0s–0.5s: "
-                "An astronaut releases a bright neon-orange sphere from 1.5m shoulder height. 0.5s–3.5s: "
+                "An astronaut holds a 25cm bright neon-orange sphere perfectly still at 1.5m shoulder "
+                "height, then opens the hand and releases it straight down without throwing it. 0.5s–3.5s: "
                 "The sphere falls very slowly in 1/6 lunar gravity, lands gently in gray lunar dust around "
                 "1.4s after release, bounces slowly, and settles."
             ),
@@ -181,12 +187,13 @@ MYSTERY_DOME = Scenario(
             law_type="gravity",
             card_name="Hidden Gravity Card",
             calibration=CalibrationSpec(method="drop_height", ref_m=1.5, px_per_meter_hint=250.0,
-                                        view="side"),
+                                        view="side", ball_diameter_m=PROBE_BALL_DIAMETER_M),
             reference_params={},
             primary_param="g_mps2",
             prompt=(
                 "Static wide-angle tripod camera inside a plain matte-gray indoor dome, zero camera movement. "
-                "0.0s–0.5s: A robotic arm releases a bright neon-orange ball from 1.5m height. 0.5s–4.5s: "
+                "0.0s–0.5s: A robotic arm holds a 25cm bright neon-orange ball perfectly still at 1.5m height, "
+                "then opens its gripper and releases it straight down without throwing it. 0.5s–4.5s: "
                 "The ball falls and bounces on the gray floor while a golf club and ball wait nearby."
             ),
         ),
