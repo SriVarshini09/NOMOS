@@ -248,14 +248,34 @@ function loadClip(url) {
   return clipCache.get(url);
 }
 
-function setSide(key, audit, label) {
-  const s = sides[key];
-  s.audit = audit || null;
-  s.label.textContent = label;
+// sealed = the Mystery Dome probe before its reveal: play the clip, but hide the measured law
+function renderChip(s) {
+  const audit = s.audit;
+  if (s.sealed && audit) {
+    s.chip.className = "chip chip-inconclusive";
+    s.chip.textContent = "LAW UNKNOWN";
+    return;
+  }
   const si = statusInfo(audit);
   s.chip.className = `chip chip-${si.cls}`;
   const noExpected = audit && !Object.keys(audit.expected_params || {}).length && audit.status === "VERIFIED";
   s.chip.textContent = audit ? (noExpected ? "LAW MEASURED" : si.label) : "";
+}
+
+function unsealSide(key) {
+  const s = sides[key];
+  if (!s.sealed) return;
+  s.sealed = false;
+  renderChip(s);
+  renderVerifier(s);
+}
+
+function setSide(key, audit, label, { sealed = false } = {}) {
+  const s = sides[key];
+  s.audit = audit || null;
+  s.sealed = sealed;
+  s.label.textContent = label;
+  renderChip(s);
   const url = audit?.clip_url || "";
   if (url !== s.src) {
     s.src = url;
@@ -513,6 +533,16 @@ function renderVerifier(s) {
   el.innerHTML = "";
   s.faultSlot.innerHTML = "";
   if (!a) { el.append(h("div", { class: "ver-empty" }, "No audit for this clip.")); return; }
+  if (s.sealed) {
+    const sym0 = paramSym(a.primary_param || "g_mps2"), unit0 = paramUnit(a.primary_param || "g_mps2");
+    const sealedNums = h("div", { class: "ver-nums" });
+    sealedNums.innerHTML =
+      `<span class="lbl">Measured ${esc(sym0)} =</span> <b style="color:#f5b544">?</b> ${esc(unit0)}` +
+      `<span class="sep">|</span><span class="lbl">Expected</span> unknown`;
+    el.append(sealedNums,
+      h("div", { class: "ver-meta", style: "grid-column: 1 / -1" }, "Hidden law — measured from this probe drop, revealed when the clip ends."));
+    return;
+  }
   const pp = a.primary_param || "";
   const sym = paramSym(pp), unit = paramUnit(pp);
   const exp = a.expected_params?.[pp];
@@ -883,7 +913,7 @@ function enterMysteryReady(bundle) {
   setBanner("ambiguous", bundle);
   renderCards(bundle, { hideProbe: true });
   setMode("probe");
-  setSide("L", bundle?.probe || null, "CLIP 1 · PROBE DROP");
+  setSide("L", bundle?.probe || null, "CLIP 1 · PROBE DROP", { sealed: true });
   pause();
   seek(0);
 }
@@ -898,7 +928,7 @@ async function runStory(bundle) {
   setBanner("probing", bundle);
   renderCards(bundle, { hideProbe: true });
   setMode("probe");
-  setSide("L", bundle.probe, "CLIP 1 · PROBE DROP");
+  setSide("L", bundle.probe, "CLIP 1 · PROBE DROP", { sealed: true });
   setLoop(false);
   seek(0);
   await new Promise((resolve) => { clock.onEnded = resolve; play(); });
@@ -906,6 +936,7 @@ async function runStory(bundle) {
   pause();
   // (b) reveal the extracted card
   state.story.phase = "reveal";
+  unsealSide("L");
   showReveal(bundle.probe_card);
   renderCards(bundle, { revealed: true });
   await sleep(2300);
