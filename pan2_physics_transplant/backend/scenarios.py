@@ -106,6 +106,21 @@ LUNAR_GOLF = Scenario(
         calibration=CalibrationSpec(method="flagstick", ref_m=2.0, px_per_meter_hint=100.0, view="side"),
         composer_kind="lunar_golf",
         constraints={"launch_time_s": 0.8, "max_range_m": LUNAR_GOLF_MAX_RANGE_M, "clip_s": 5.0},
+        # Live photo mode: both arms start from the same real Apollo 17 frame (NASA AS17-134-20382) with a club
+        # and a 25 cm orange ball painted in (scripts/make_start_frame.py --scene golf), same seed.
+        photo_starting_image="moon_golf_start.png",
+        photo_vanilla_prompt=("Static camera, zero camera movement. The golfer hits the orange ball toward the "
+                              "flag on the Moon."),
+        photo_constraints={
+            # ~2.4 m of open ground between the ball and the right edge at the astronaut's depth (200 px/m);
+            # a 60° lob makes the slow lunar hang visible: rises ~1.1 s, lands ~3.1 s
+            "max_range_m": 2.4, "launch_angle_deg": 60.0, "launch_time_s": 0.8,
+            "camera_text": ("Real Apollo lunar surface footage continuing exactly from this photograph, locked-off "
+                            "tripod camera, zero camera movement, same lighting and film look."),
+            "actor_text": "The astronaut, holding the golf club,",
+            "ball_text": "25cm orange ball",
+            "goal_text": "toward the flag",
+        },
     ),
     benchmark_seeds=[1000, 1001, 1002],
 )

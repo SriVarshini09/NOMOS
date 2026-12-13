@@ -191,7 +191,19 @@ def _detect_candidates(frame: np.ndarray, lo: np.ndarray, hi: np.ndarray, min_r:
     return cands
 
 
-def _pick(cands: list, prev: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
+SIZE_RATIO_MIN, SIZE_RATIO_MAX = 0.4, 2.5  # area vs the last detected ball
+
+
+def _pick(cands: list, prev: Optional[tuple[float, float, float]], prev_area: Optional[float] = None
+          ) -> Optional[tuple[float, float, float]]:
+    """Choose the ball among this frame's candidates.
+
+    Once the ball has been seen, only candidates of a similar size qualify. Live clips showed why: when the ball
+    blurred out for a frame at impact, the nearest remaining blob was a red flag fragment a quarter its size,
+    and nearest-neighbour tracking then stayed on the flag. A missed frame is better than a borrowed object.
+    """
+    if prev_area:
+        cands = [c for c in cands if SIZE_RATIO_MIN * prev_area <= c[3] <= SIZE_RATIO_MAX * prev_area]
     if not cands:
         return None
     if prev is not None and len(cands) > 1:
@@ -200,7 +212,7 @@ def _pick(cands: list, prev: Optional[tuple[float, float, float]]) -> Optional[t
         best = min(big, key=lambda c: math.hypot(c[0] - prev[0], c[1] - prev[1]))
     else:
         best = max(cands, key=lambda c: c[3])
-    return (float(best[0]), float(best[1]), float(best[2]))
+    return (float(best[0]), float(best[1]), float(best[2]), float(best[3]))
 
 
 STATIC_BLOB_FRAC = 0.85  # a blob at the same spot in >= 85 % of frames is scenery, not the ball
@@ -254,12 +266,14 @@ def track_ball(video_path: str, hsv_lo=TRACK_HSV_LO, hsv_hi=TRACK_HSV_HI, min_ra
     points: list[Optional[tuple[float, float, float]]] = []
     shifts: list[float] = []
     prev = None
+    prev_area = None
     for i, fr in enumerate(cands):
-        p = _pick(fr, prev)
+        hit = _pick(fr, prev, prev_area)
+        p = hit[:3] if hit is not None else None
         shifts.append(0.0 if i == 0 else _background_shift(grays[i - 1], grays[i], (prev, p)))
         points.append(p)
-        if p is not None:
-            prev = p
+        if hit is not None:
+            prev, prev_area = p, hit[3]
     return Track(fps=fps, n_frames=len(points), width=w, height=h, points=points, camera_shift=shifts)
 
 

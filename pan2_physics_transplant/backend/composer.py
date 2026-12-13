@@ -120,7 +120,7 @@ def _compose_side(scenario: Scenario, card_a: PhysicsCard, card_b: PhysicsCard) 
     earth_v = _need(card_a, "launch_speed_mps", "strike (A)")
     if earth_v <= 0:
         raise ValueError(f"strike card '{card_a.id}' has non-positive launch_speed_mps={earth_v}")
-    theta_raw = float(card_a.params.get("launch_angle_deg", DEFAULT_LAUNCH_ANGLE_DEG))
+    theta_raw = float(cons.get("launch_angle_deg") or card_a.params.get("launch_angle_deg", DEFAULT_LAUNCH_ANGLE_DEG))
     if not 1.0 <= theta_raw <= 89.0:
         raise ValueError(f"strike card '{card_a.id}' launch_angle_deg={theta_raw} out of range")
 
@@ -191,6 +191,9 @@ def _compose_side(scenario: Scenario, card_a: PhysicsCard, card_b: PhysicsCard) 
         camera = ("Static wide-angle tripod camera on the lunar surface, zero camera movement, "
                   "a 2m white flagstick planted in the gray lunar dust.")
         actor, ball, g_words, goal = "A golfer", "bright neon-orange golf ball", "lunar", "toward the flagstick"
+        # photo mode: the real frame decides what is in shot, so the script must name what is there
+        camera = cons.get("camera_text", camera)
+        actor, ball, goal = cons.get("actor_text", actor), cons.get("ball_text", ball), cons.get("goal_text", goal)
     else:
         camera = ("Static wide-angle tripod camera inside a plain matte-gray indoor dome, "
                   "zero camera movement.")
@@ -210,8 +213,12 @@ def _compose_side(scenario: Scenario, card_a: PhysicsCard, card_b: PhysicsCard) 
         f"0.0s–{_t(launch_s)}: {actor} {swing}{' beside the ' + ball if not lunar else ''}.",
         f"{_t(launch_s)}: The {ball} leaves the clubface with a {phrase('launch_speed_mps', v)} "
         f"at a {phrase('launch_angle_deg', theta)}.",
-        f"Under {g_words} {phrase('g_mps2', g)} it {rise} to an apex of {f0['apex_h']:.2f} m at "
-        f"{_t(f0['apex_t'])} and lands at {_t(l0['t'])}, {l0['x']:.2f} m away.",
+        (f"Under {g_words} {phrase('g_mps2', g)} it rises slowly for {f0['apex_t'] - launch_s:.1f} seconds to a "
+         f"high arc, hangs gently at an apex of {f0['apex_h']:.2f} m at {_t(f0['apex_t'])}, drifts down and lands "
+         f"at {_t(l0['t'])}, {l0['x']:.2f} m away."
+         if g < 6.0 else
+         f"Under {g_words} {phrase('g_mps2', g)} it {rise} to an apex of {f0['apex_h']:.2f} m at "
+         f"{_t(f0['apex_t'])} and lands at {_t(l0['t'])}, {l0['x']:.2f} m away."),
     ]
     wall_t = sim["walls"][0] if sim["walls"] else None
     wall_txt = f" bumps the far wall at {_t(wall_t)}," if wall_t is not None else ""

@@ -52,6 +52,7 @@ class CompareRequest(BaseModel):
     scenario_id: str
     seed: int = 1000
     reuse_cards: bool = True
+    reference_cards: list[Literal["A", "B"]] = []   # ground these sources on a Verified Reference Card
 
 
 class MysteryRequest(BaseModel):
@@ -153,8 +154,40 @@ def run_compare(req: CompareRequest):
     else:
         steps = pipeline.compare_step_names(sc)
         job = jobs.start_job("compare", steps, lambda p: pipeline.run_compare(
-            req.scenario_id, seed=req.seed, reuse_cards=req.reuse_cards, progress=p))
+            req.scenario_id, seed=req.seed, reuse_cards=req.reuse_cards, progress=p,
+            reference_cards=tuple(req.reference_cards)))
     return {"job_id": job.job_id}
+
+
+@app.get("/api/reference-card/{scenario_id}/{key}")
+def get_reference_card(scenario_id: str, key: str):
+    _scenario_or_404(scenario_id)
+    if key not in ("A", "B"):
+        raise HTTPException(404, "source must be A or B")
+    try:
+        return pipeline.reference_card(scenario_id, key).model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/live-audit")
+def live_audit():
+    """Real FastPAN2 clips (backend reactor) with their physics audits, newest first."""
+    return {"runs": pipeline.list_live_audits()}
+
+
+@app.get("/api/export-rejected/{run_id}")
+def export_rejected(run_id: str):
+    """PAN-3 rejected sample for a clip that broke its known law (written at gating time, or built now)."""
+    if not _safe_part(run_id):
+        raise HTTPException(404, "not found")
+    path = pipeline._rejected_path(run_id)
+    if not path.is_file():
+        audit = pipeline._run_audit(run_id)
+        if audit is None or audit.status != "VIOLATION":
+            raise HTTPException(404, "no rejected sample: the clip is not a VIOLATION")
+        pipeline._write_json(path, pipeline.build_rejected_sample(audit))
+    return FileResponse(path, media_type="application/json", filename=f"pan3_rejected_{run_id}.json")
 
 
 @app.post("/api/run-mystery-chain")

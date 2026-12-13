@@ -69,6 +69,12 @@ class TargetSpec(BaseModel):
     analysis_window_s: Optional[tuple[float, float]] = None
     composer_kind: Literal["lunar_golf", "ice_bank", "dome_shot"]
     constraints: dict[str, Any] = Field(default_factory=dict)
+    # Live photo mode: both rollouts start from this real photo (same frame, same seed). The photo fixes the
+    # framing, so the vanilla prompt, the scale and the composer's range/wording come from these instead.
+    photo_starting_image: Optional[str] = None
+    photo_vanilla_prompt: Optional[str] = None
+    photo_calibration: Optional[CalibrationSpec] = None
+    photo_constraints: dict[str, Any] = Field(default_factory=dict)
 
 
 class Scenario(BaseModel):
@@ -157,6 +163,10 @@ class RolloutAudit(BaseModel):
     tracked_xy: list[list[float]] = Field(default_factory=list)   # [[t_s, x_px, y_px], ...]
     expected_xy: list[list[float]] = Field(default_factory=list)  # predicted path under expected law
     created_at: str = ""
+    # probe card gating: "accepted" | "rejected: <why>" | None (not a gated probe)
+    card_gate: Optional[str] = None
+    rejected_sample_url: Optional[str] = None     # PAN-3 rejected-sample download, when one was written
+    starting_image_url: Optional[str] = None      # real-photo frame 0, when the clip started from one
 
 
 class ComposedScript(BaseModel):
@@ -212,6 +222,7 @@ class CompareBundle(BaseModel):
     pair_id: Optional[str] = None
     pair_exportable: bool = False
     pair_note: str = ""
+    reference_keys: list[str] = Field(default_factory=list)   # sources grounded on a Verified Reference Card
 
 
 class MysteryBundle(BaseModel):

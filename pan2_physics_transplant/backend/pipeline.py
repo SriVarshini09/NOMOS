@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import config
+from .scene_constants import VERIFY_TOLERANCE_PCT
 from .schemas import (
     CalibrationSpec,
     ComposedScript,
@@ -153,6 +154,46 @@ def resolve_starting_image(scenario: Scenario) -> Optional[str]:
     return _resolve_image(scenario.starting_image)
 
 
+def photo_meta(image_path: Optional[str]) -> dict:
+    """Sidecar facts about a real starting photo (<image>.json, written by scripts/make_start_frame.py):
+    px_per_meter at the subject's depth in frame 0, ball diameter, ball position, provenance."""
+    if not image_path:
+        return {}
+    return _read_json(Path(image_path).with_suffix(".json")) or {}
+
+
+def _photo_calibration(meta: dict, fallback: Optional[CalibrationSpec], view: str = "side") -> Optional[CalibrationSpec]:
+    """Known frame-0 scale beats auto-detecting a flagstick in a real photo; ball size is the backup."""
+    ppm = meta.get("px_per_meter")
+    if ppm:
+        how = meta.get("px_per_meter_how", "")
+        return CalibrationSpec(method="fixed", px_per_meter_hint=float(ppm), view=view,
+                               ball_diameter_m=meta.get("ball_diameter_m"),
+                               label=f"photo frame 0 ({float(ppm):.0f} px/m{', ' + how if how else ''})")
+    if meta.get("ball_diameter_m"):
+        return CalibrationSpec(method="ball_size", ball_diameter_m=float(meta["ball_diameter_m"]), view=view)
+    return fallback
+
+
+def effective_target(scenario: Scenario, backend: Optional[str]) -> tuple[Scenario, Optional[str]]:
+    """(scenario, starting_image) for the vanilla + transplanted rollouts.
+
+    Live runs with a real photo start BOTH arms from that same photo and use the photo's vanilla prompt, scale
+    and composer constraints. The mock keeps the synthetic scenario (it renders its own scene).
+    """
+    t = scenario.target
+    image = _resolve_image(t.photo_starting_image) if backend == "reactor" else None
+    if image is None:
+        return scenario, resolve_starting_image(scenario)
+    cal = _photo_calibration(photo_meta(image), t.photo_calibration or t.calibration, t.calibration.view)
+    new_t = t.model_copy(update={
+        "vanilla_prompt": t.photo_vanilla_prompt or t.vanilla_prompt,
+        "calibration": cal,
+        "constraints": {**t.constraints, **t.photo_constraints},
+    })
+    return scenario.model_copy(update={"target": new_t}), image
+
+
 def effective_source(source, backend: Optional[str]):
     """(source, starting_image) actually used for a probe.
 
@@ -165,8 +206,9 @@ def effective_source(source, backend: Optional[str]):
     update = {}
     if source.photo_prompt:
         update["prompt"] = source.photo_prompt
-    if source.photo_calibration is not None:
-        update["calibration"] = source.photo_calibration
+    cal = _photo_calibration(photo_meta(image), source.photo_calibration, source.calibration.view)
+    if cal is not None:
+        update["calibration"] = cal
     return source.model_copy(update=update), image
 
 
@@ -231,6 +273,114 @@ def list_latest_cards() -> list[PhysicsCard]:
     return out
 
 
+# --------------------------------------------------------------- probe card gating
+def gate_probe(source, audit: RolloutAudit) -> Optional[str]:
+    """None = not gated (no known law, e.g. the Mystery Dome). Otherwise "accepted" or "rejected: why".
+
+    A probe of a KNOWN world (the Moon is 1.62 m/s²) that misses its own textbook law by more than the
+    verify tolerance would carry PAN 2's error into every downstream composition, so it is not a card.
+    """
+    ref = source.reference_params.get(source.primary_param) if source.reference_params else None
+    if ref is None:
+        return None
+    if audit.status == "VERIFIED":
+        return "accepted"
+    if audit.status == "VIOLATION":
+        got = audit.measured_params.get(source.primary_param)
+        if got is None or not ref:
+            return "rejected: violates the known law"
+        signed = (got - ref) / ref * 100.0
+        return (f"rejected: measured {source.primary_param} = {got:.2f} vs known {ref:.2f}"
+                f" ({signed:+.0f}%, tolerance ±{VERIFY_TOLERANCE_PCT:.0f}%)")
+    return None  # INCONCLUSIVE never yields a card anyway
+
+
+def _rejected_path(run_id: str) -> Path:
+    return Path(config.PAIRS_DIR) / f"pan3_rejected_{run_id}.json"
+
+
+def build_rejected_sample(audit: RolloutAudit, scenario_id: Optional[str] = None, source_key: Optional[str] = None,
+                          starting_image: Optional[str] = None) -> dict:
+    """A PAN-3 negative example: this (frame, prompt) produced a clip that breaks the stated, known law."""
+    p = audit.primary_param
+    return {
+        "type": "pan3_rejected_sample",
+        "schema_version": 1,
+        "run_id": audit.run_id,
+        "scenario_id": scenario_id,
+        "source_key": source_key,
+        "backend": audit.backend,
+        "seed": audit.seed,
+        "condition": {"prompt": audit.prompt, "starting_image": starting_image},
+        "rejected_clip": audit.clip_url,
+        "pan2_caption": audit.llm_caption,
+        "rewrite_status": audit.rewrite_status,
+        "law": {"param": p, "expected": audit.expected_params.get(p), "measured": audit.measured_params.get(p),
+                "error_pct": audit.physics_error_pct},
+        "status": audit.status,
+        "fault_source": audit.fault_source,
+        "earth_prior_drift": audit.earth_prior_drift,
+        "first_violation_s": audit.first_violation_s,
+        "reason": audit.violation_reason,
+        "calibration": audit.calibration_method,
+        "fit_r2": audit.fit_r2,
+        "created_at": config.now_iso(),
+    }
+
+
+def write_rejected_sample(audit: RolloutAudit, **kw) -> str:
+    _write_json(_rejected_path(audit.run_id), build_rejected_sample(audit, **kw))
+    return f"/api/export-rejected/{audit.run_id}"
+
+
+def reference_card(scenario_id: str, key: str) -> PhysicsCard:
+    """A Verified Reference Card: the source world's textbook law, not a measurement (e.g. Moon g = 1.62 m/s²).
+
+    Used to ground a target shot when the live probe is too noisy to trust. A strike reference also carries a
+    typical chip (6 m/s at 35°): the composer re-solves the launch speed for the target range anyway.
+    """
+    source = _source(get_scenario(scenario_id), key)
+    if not source.reference_params:
+        raise ValueError(f"{scenario_id} source {key} ({source.label}) has no known law to reference")
+    params = dict(source.reference_params)
+    if source.law_type == "strike_bounce":
+        params.setdefault("launch_speed_mps", 6.0)
+        params.setdefault("launch_angle_deg", 35.0)
+    law = ", ".join(f"{k} = {v:g}" for k, v in source.reference_params.items())
+    return PhysicsCard(
+        id=f"ref-{scenario_id}-{key}", name=f"Verified Reference Card ({source.card_name})",
+        source_world=source.world, law_type=source.law_type, params=params, confidence_r2=1.0,
+        px_per_meter=0.0, scenario_id=scenario_id, source_key=key, source_run_id=None,
+        calibration_method="reference (textbook value, not measured)",
+        notes=f"Known {source.world} law ({law}); used instead of a live probe.", created_at=config.now_iso())
+
+
+def keep_start_frame(video: VideoResult, start_image: Optional[str]) -> Optional[str]:
+    """Copy the real-photo frame 0 into the run folder (the UI shows it next to the clip). Returns its URL."""
+    if not start_image or not Path(start_image).is_file():
+        return None
+    dest = Path(video.run_dir) / "starting_frame.png"
+    if not dest.exists():
+        import shutil
+        shutil.copyfile(start_image, dest)
+    return f"/runs/{video.run_id}/starting_frame.png"
+
+
+def list_live_audits() -> list[dict]:
+    """Every live (reactor) clip with an audit on disk, newest first: the Real FastPAN2 Physics Audit."""
+    out = []
+    for path in Path(config.RUNS_DIR).glob("*/audit.json"):
+        audit = _run_audit(path.parent.name)
+        if audit is None or audit.backend != "reactor":
+            continue
+        req = _read_json(path.parent / "request.json") or {}
+        out.append({"audit": audit.model_dump(mode="json"), "run_id": audit.run_id,
+                    "label": req.get("label") or audit.label, "created_at": audit.created_at,
+                    "rejected_sample_url": f"/api/export-rejected/{audit.run_id}" if audit.status == "VIOLATION" else None})
+    out.sort(key=lambda d: d["run_id"], reverse=True)
+    return out
+
+
 def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
                      progress: Progress = None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
     scenario = get_scenario(scenario_id)
@@ -251,7 +401,17 @@ def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
     card, audit = _tracker().extract_card(
         video, source, card_id=config.new_id(f"card-{scenario_id}-{key}"), scenario_id=scenario_id,
         **_hsv_kwargs())
+    audit.starting_image_url = keep_start_frame(video, start_image)
+    audit.card_gate = gate_probe(source, audit)
+    if audit.card_gate and audit.card_gate.startswith("rejected"):
+        audit.rejected_sample_url = write_rejected_sample(audit, scenario_id=scenario_id, source_key=key,
+                                                          starting_image=start_image)
+        card = None
     _write_audit(video, audit)
+    if card is None and audit.card_gate and audit.card_gate.startswith("rejected"):
+        _emit(progress, s_extract, "error", f"probe card {audit.card_gate} — use the Verified Reference Card "
+                                            f"or export it as a PAN-3 rejected sample")
+        return card, audit
     if card is not None:
         _save_card(card, scenario_id, key)
         _emit(progress, s_extract, "done", _card_summary(card))
@@ -434,10 +594,10 @@ def _finish_pair(bundle, scenario_id: str, cards, composed, starting_image, seed
 
 
 def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
-                progress: Progress = None) -> CompareBundle:
-    scenario = get_scenario(scenario_id)
+                progress: Progress = None, reference_cards: tuple[str, ...] | list[str] = ()) -> CompareBundle:
     client = config.get_client()
     backend = _client_backend(client)
+    scenario, start = effective_target(get_scenario(scenario_id), backend)
     bundle = CompareBundle(bundle_id=config.new_id(f"bundle-{scenario_id}"), scenario_id=scenario_id,
                            backend=backend, created_at=config.now_iso(), seed=seed)
     errors: list[str] = []
@@ -445,6 +605,14 @@ def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
     # 1) cards
     cards: dict[str, Optional[PhysicsCard]] = {}
     for key in ("A", "B"):
+        if key in reference_cards:
+            card = reference_card(scenario_id, key)
+            cards[key] = card
+            setattr(bundle, f"card_{key.lower()}", card)
+            bundle.reference_keys.append(key)
+            _emit(progress, step_probe(key, _source(scenario, key).label), "done", "Verified Reference Card (no probe)")
+            _emit(progress, step_extract(_source(scenario, key).card_name), "done", _card_summary(card))
+            continue
         try:
             card, audit = get_or_probe_card(scenario_id, key, seed, reuse=reuse_cards, client=client,
                                             progress=progress)
@@ -488,8 +656,8 @@ def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
 
     # 3) render vanilla + transplanted (same seed, same starting image)
     target = scenario.target
-    start = resolve_starting_image(scenario)
-    _emit(progress, STEP_RENDER, "running", f"2 rollouts in parallel, seed {seed}")
+    _emit(progress, STEP_RENDER, "running", f"2 rollouts in parallel, seed {seed}"
+          + (f", both from {Path(start).name}" if start else ""))
     v_video, t_video, gen_err = _render_pair(client, scenario_id, target.vanilla_prompt, composed.prompt,
                                              seed, start, ("vanilla", "transplanted"))
     errors += gen_err
@@ -500,6 +668,11 @@ def run_compare(scenario_id: str, seed: int = 1000, reuse_cards: bool = True,
     _emit(progress, STEP_VERIFY, "running", "tracking + fitting both clips")
     bundle.vanilla = _audit(v_video, composed, target, target.calibration, "Vanilla PAN 2", errors)
     bundle.transplanted = _audit(t_video, composed, target, target.calibration, "Physics Transplant", errors)
+    if start and backend == "reactor":
+        for vid, aud in ((v_video, bundle.vanilla), (t_video, bundle.transplanted)):
+            if vid is not None and aud is not None:
+                aud.starting_image_url = keep_start_frame(vid, start)
+                _write_audit(vid, aud)
     _emit(progress, STEP_VERIFY, "done",
           f"vanilla {_verify_detail(bundle.vanilla)} | transplanted {_verify_detail(bundle.transplanted)}")
 
