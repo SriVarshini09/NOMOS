@@ -24,12 +24,13 @@ class CalibrationSpec(BaseModel):
     drop_height : px_per_meter = (y_contact_px - y_release_px) / ref_m, using the ball CENTER from
                   the stationary pre-release frames to the first ground contact (ref_m = center travel)
     fixed       : px_per_meter = px_per_meter_hint (scale bar in frame, or inherited from a probe)
+    ball_size   : px_per_meter = median ball diameter in px / ball_diameter_m
     For flagstick/drop_height, px_per_meter_hint is a fallback ONLY if allow_hint_fallback is True.
     ball_diameter_m : if set and the primary method fails, px_per_meter = ball diameter in px / this
                   (real PAN 2 clips often toss instead of drop, or omit the flagstick; the prompt states
                   the ball size, so the ball itself is the scale reference). Tried before the hint.
     """
-    method: Literal["flagstick", "drop_height", "fixed"]
+    method: Literal["flagstick", "drop_height", "fixed", "ball_size"]
     ref_m: Optional[float] = None
     px_per_meter_hint: Optional[float] = None
     allow_hint_fallback: bool = False
@@ -50,6 +51,11 @@ class SourceSpec(BaseModel):
     reference_params: dict[str, float] = Field(default_factory=dict)  # textbook values for the probe audit
     primary_param: str              # param the probe audit scores, e.g. "g_mps2"
     analysis_window_s: Optional[tuple[float, float]] = None
+    starting_image: Optional[str] = None   # real photo for frame 0 of the probe (under data/start_images/)
+    # Used instead of prompt/calibration when a LIVE probe starts from starting_image: the photo fixes the
+    # scene (e.g. the ball is held at waist height, not 1.5 m), so the script and the scale must match it.
+    photo_prompt: Optional[str] = None
+    photo_calibration: Optional[CalibrationSpec] = None
 
 
 class TargetSpec(BaseModel):

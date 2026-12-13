@@ -824,6 +824,8 @@ def _calibrate(video_path: str, track: Track, spec: CalibrationSpec, seg: Option
     hint = spec.px_per_meter_hint if (spec.px_per_meter_hint and spec.px_per_meter_hint > 0) else None
     if spec.method == "fixed":
         return (hint, spec.label or "fixed") if hint else (None, "fixed calibration without px_per_meter_hint")
+    if spec.method == "ball_size":
+        return _ball_size_ppm(track, spec.ball_diameter_m or 0.0)
     if spec.method == "flagstick":
         ppm, why = _flagstick_ppm(_read_first_frame(video_path), spec.ref_m)
     elif spec.method == "drop_height":

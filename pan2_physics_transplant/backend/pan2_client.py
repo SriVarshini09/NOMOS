@@ -1070,6 +1070,25 @@ _SUCCESS = {"succeeded", "success", "successful", "completed", "complete", "done
 _FAILURE = {"failed", "failure", "error", "errored", "canceled", "cancelled", "rejected", "expired",
             "timeout", "timed_out", "aborted"}
 _RETRY_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+def fit_frame(img: np.ndarray, focus_y: float = 0.5) -> np.ndarray:
+    """Centre-crop to the W:H video aspect, then resize to W x H (a real photo must not be stretched).
+
+    focus_y (0 = top, 1 = bottom) picks which horizontal band survives when a tall/square photo is cropped.
+    """
+    h, w = img.shape[:2]
+    target = W / H
+    if abs(w / h - target) > 1e-3:
+        if w / h > target:                      # too wide: crop the sides
+            nw = int(round(h * target))
+            x0 = (w - nw) // 2
+            img = img[:, x0:x0 + nw]
+        else:                                   # too tall: keep a band around focus_y
+            nh = int(round(w / target))
+            y0 = int(round(min(max(focus_y * h - nh / 2, 0), h - nh)))
+            img = img[y0:y0 + nh, :]
+    return cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+
+
 _MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 _MAX_UPLOAD = 64 * 1024 * 1024
 
@@ -1233,7 +1252,7 @@ class ReactorPAN2Client(PAN2Client):
         if mime and size_ok and path.stat().st_size < _MAX_UPLOAD:
             return path.read_bytes(), mime, path.name, path
         if not size_ok:
-            img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            img = fit_frame(img)
         out = rd / "starting_frame.png"
         cv2.imwrite(str(out), img)
         data = out.read_bytes()

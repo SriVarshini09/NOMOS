@@ -149,3 +149,31 @@ def test_ball_that_never_moves_is_still_reported(tmp_path):
     write_mp4(frames, p, fps=FPS)
     tr = tracker.track_ball(str(p))
     assert sum(pt is not None for pt in tr.points) == N               # static ball kept when nothing moves
+
+
+def test_ball_size_as_primary_calibration(tmp_path):
+    ppm = 200.0
+    r = int(round(PROBE_BALL_DIAMETER_M * ppm / 2))     # 25 px
+    p = tmp_path / "photo_drop.mp4"
+    _render(p, _toss_positions(1.62, ppm, r, vx_mps=0.0, vy_mps=0.0), r)
+    cal = CalibrationSpec(method="ball_size", ball_diameter_m=PROBE_BALL_DIAMETER_M, view="side")
+    card, a = tracker.extract_card(video_result(p, "photo"), _source(cal), card_id="c", scenario_id="lunar_golf")
+    assert a.calibration_method.startswith("ball size")
+    assert card is not None and abs(card.params["g_mps2"] - 1.62) / 1.62 < 0.06
+
+
+def test_photo_overrides_only_for_live_probes(monkeypatch, tmp_path):
+    from backend import config, pipeline
+    src = get_scenario("lunar_golf").sources[1]
+    img = tmp_path / "moon_drop_start.png"
+    cv2.imwrite(str(img), np.zeros((8, 8, 3), np.uint8))
+    monkeypatch.setattr(config, "START_IMAGES_DIR", tmp_path)
+    mock_src, mock_img = pipeline.effective_source(src, "mock")
+    assert mock_img is None and mock_src.prompt == src.prompt and mock_src.calibration.method == "drop_height"
+    live_src, live_img = pipeline.effective_source(src, "reactor")
+    assert live_img == str(img)
+    assert live_src.prompt == src.photo_prompt and live_src.calibration.method == "ball_size"
+    monkeypatch.setattr(config, "START_IMAGES_DIR", tmp_path / "missing")
+    monkeypatch.setattr(config, "ROOT", tmp_path / "missing")
+    nophoto_src, nophoto_img = pipeline.effective_source(src, "reactor")
+    assert nophoto_img is None and nophoto_src.prompt == src.prompt

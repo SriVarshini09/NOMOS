@@ -78,6 +78,19 @@ LUNAR_GOLF = Scenario(
                 "The sphere falls very slowly in 1/6 lunar gravity, lands gently in gray lunar dust around "
                 "1.4s after release, bounces slowly, and settles."
             ),
+            # Live only: frame 0 is a real Apollo 17 photo (NASA AS17-134-20382, public domain) with a 25 cm orange
+            # ball painted into the right glove at waist height (scripts/make_start_frame.py).
+            starting_image="moon_drop_start.png",
+            photo_prompt=(
+                "Real Apollo lunar surface footage continuing exactly from this photograph, locked-off tripod "
+                "camera, zero camera movement, same lighting and film look. 0.0s–0.5s: The astronaut holds the "
+                "25cm orange ball still in the right glove at waist height, then opens the hand and releases it "
+                "straight down without throwing it. 0.5s–4.0s: The ball falls slowly in 1/6 lunar gravity, "
+                "lands in the gray lunar dust beside the boots about 0.9s after release, bounces low a few "
+                "times and settles. The lunar module, flag and rover stay still."
+            ),
+            photo_calibration=CalibrationSpec(method="ball_size", ball_diameter_m=PROBE_BALL_DIAMETER_M,
+                                              view="side"),
         ),
     ],
     target=TargetSpec(

@@ -150,9 +150,30 @@ def probe_step_names(scenario: Scenario, key: str) -> list[str]:
 
 def resolve_starting_image(scenario: Scenario) -> Optional[str]:
     """scenario.starting_image if that file exists under data/start_images (or as given), else None."""
-    if not scenario.starting_image:
+    return _resolve_image(scenario.starting_image)
+
+
+def effective_source(source, backend: Optional[str]):
+    """(source, starting_image) actually used for a probe.
+
+    A live (reactor) probe whose real photo exists starts from that photo and uses the photo's own prompt and
+    calibration. The mock never does: it renders its own synthetic scene, so the original spec stays valid.
+    """
+    image = _resolve_image(source.starting_image) if backend == "reactor" else None
+    if image is None:
+        return source, None
+    update = {}
+    if source.photo_prompt:
+        update["prompt"] = source.photo_prompt
+    if source.photo_calibration is not None:
+        update["calibration"] = source.photo_calibration
+    return source.model_copy(update=update), image
+
+
+def _resolve_image(name: Optional[str]) -> Optional[str]:
+    if not name:
         return None
-    raw = Path(scenario.starting_image)
+    raw = Path(name)
     for cand in (Path(config.START_IMAGES_DIR) / raw.name, raw, Path(config.ROOT) / raw):
         if cand.is_file():
             return str(cand)
@@ -213,13 +234,14 @@ def list_latest_cards() -> list[PhysicsCard]:
 def run_source_probe(scenario_id: str, key: str, seed: int, client=None,
                      progress: Progress = None) -> tuple[Optional[PhysicsCard], RolloutAudit]:
     scenario = get_scenario(scenario_id)
-    source = _source(scenario, key)
     client = client or config.get_client()
+    source, start_image = effective_source(_source(scenario, key), _client_backend(client))
     s_probe, s_extract = step_probe(key, source.label), step_extract(source.card_name)
 
     _emit(progress, s_probe, "running", f"rendering 5 s probe clip (seed {seed})")
     try:
-        video = client.generate(source.prompt, 5, seed, starting_image=None, label=f"{scenario_id}-probe{key}")
+        video = client.generate(source.prompt, 5, seed, starting_image=start_image,
+                                label=f"{scenario_id}-probe{key}")
     except Exception as exc:
         _emit(progress, s_probe, "error", f"generation failed: {exc}")
         raise
