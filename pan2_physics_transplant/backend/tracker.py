@@ -158,7 +158,7 @@ def sample_ball_hsv(video_path: str, t_s: float, x: float, y: float, radius_px: 
 # "neon-orange" ball as red-orange (H ~0-12, i.e. it wraps through red at 180), and with the narrow
 # band only a few pixels of the gold astronaut visor (H ~19, V ~130) survive. The wrap is handled by
 # _hsv_mask (lo H > hi H). Verified on the first live FastPAN2 Moon Drop clip, 2026-12-13.
-TRACK_HSV_LO = (172, 150, 150)
+TRACK_HSV_LO = (172, 90, 90)   # S/V floor 90: a realistically lit ball has a shaded side (seen live, S~105 V~115)
 TRACK_HSV_HI = (22, 255, 255)
 
 
