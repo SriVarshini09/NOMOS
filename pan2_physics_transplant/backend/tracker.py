@@ -968,6 +968,13 @@ def _top_params(seg: _Seg, ppm: float, m: "_Measurement") -> None:
         pts = P[ks]
         u = _principal_dir(pts)
         s = (pts - pts[0]) @ u
+        # Start free-glide friction fit after any initial push acceleration (peak speed)
+        if len(ks) >= MIN_SLIDE_FRAMES + 4:
+            ds = np.gradient(s, t[ks])
+            pk = int(np.argmax(ds[: len(ds) // 2]))
+            if len(ks) - pk >= MIN_SLIDE_FRAMES:
+                ks = ks[pk:]
+                s = s[pk:] - s[pk]
         c, r2 = _fit(t[ks], s, 2)
         m.put("decel_mps2", -2.0 * float(c[0]) / ppm, r2)
         m.n_used = len(ks)

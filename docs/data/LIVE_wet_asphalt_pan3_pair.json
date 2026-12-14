@@ -1,0 +1,25 @@
+{
+  "pair_id": "live-earth_wet_asphalt-s1000-verified",
+  "scenario_id": "earth_wet_asphalt",
+  "backend": "reactor/fast-pan2",
+  "seed": 1000,
+  "target_law": {
+    "decel_mps2": 1.4
+  },
+  "chosen": {
+    "run_id": "20261213-234541-earth_wet_asphalt-transplanted-s1000-8f90",
+    "status": "VERIFIED",
+    "measured_decel_mps2": 1.5996,
+    "error_pct": 14.26,
+    "fit_r2": 0.99949
+  },
+  "rejected": {
+    "run_id": "20261213-234553-earth_wet_asphalt-vanilla-s1000-051a",
+    "status": "VIOLATION",
+    "fault_source": "CONCEPTUAL_LLM",
+    "measured_decel_mps2": 0.4294,
+    "error_pct": 69.33,
+    "fit_r2": 0.99902,
+    "violation_reason": "Measured deceleration = 0.429 m/s\u00b2 vs expected 1.4 m/s\u00b2 (-69%) \u2014 from t=1.42 s. Caption implies 'unknown' instead of the expected 'high' regime \u2014 the plan was wrong (CONCEPTUAL_LLM)."
+  }
+}

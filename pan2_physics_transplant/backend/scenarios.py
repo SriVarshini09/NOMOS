@@ -117,7 +117,7 @@ LUNAR_GOLF = Scenario(
         constraints={"launch_time_s": 0.8, "max_range_m": LUNAR_GOLF_MAX_RANGE_M, "clip_s": 5.0},
         # Live (reactor) mode, built for TRAINING data: a natural white golf ball, nothing painted in. Both prompts
         # share the same scene text word for word and differ only in the physics. The grounded clip is rendered
-        # first from text; its own frame 0 then seeds the vanilla clip (scripts/live_golf_pair.py), so both arms
+        # first from text; its own frame 0 then seeds the vanilla clip (backend/pipeline.py:_render_chain), so both arms
         # start from the same in-distribution frame with the same seed.
         photo_vanilla_prompt=(LIVE_GOLF_SCENE + " The golfer hits the white golf ball toward the flag on the Moon."),
         photo_calibration=CalibrationSpec(method="flagstick", ref_m=2.0, view="side"),

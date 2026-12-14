@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NOMOS — Drop-In Physics Plugin for PAN 2 World Models</title>
+  <meta name="description" content="NOMOS freezes physical laws into Physics Cards, compiles exact kinematics from plain user prompts, and verifies rendered video pixels deterministically on live FastPAN2." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Sticky Frosted Navbar -->
+  <header class="nav">
+    <div class="container nav-inner">
+      <a href="#" class="brand">
+        <span class="brand-dot"></span>
+        <span>NOMOS</span>
+        <span class="brand-tag">PAN 2 Plugin</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#comparisons">Comparisons</a>
+        <a href="#findings">PAN 2 Findings</a>
+        <a href="#benchmark">16-Run Audit</a>
+        <a href="#plugin">Plug In</a>
+      </nav>
+      <a class="btn btn-dark" href="https://github.com/SriVarshini09/NOMOS" target="_blank" rel="noopener">
+        GitHub Repo ↗
+      </a>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section class="hero">
+    <div class="container">
+      <div class="eyebrow">Live Evaluation on IFM Reactor · <code>reactor/fast-pan2</code></div>
+      <h1>World models get the look right<br />and the physics wrong.</h1>
+      <p class="hero-sub">
+        <strong>NOMOS</strong> is a drop-in physics plugin for PAN 2. Both sides receive the exact same user prompt,
+        exact same <code>frame0.png</code>, and matched seed. NOMOS automatically composes frozen
+        <strong>Physics Cards</strong> into timed kinematic waypoints and verifies the rendered pixels deterministically.
+      </p>
+
+      <div class="hero-actions">
+        <a class="btn btn-dark btn-lg" href="#comparisons">Watch Live Comparisons</a>
+        <a class="btn btn-light btn-lg" href="#plugin">Plug In NOMOS</a>
+        <a class="btn btn-ghost btn-lg" href="https://github.com/SriVarshini09/NOMOS" target="_blank" rel="noopener">View Code on GitHub ↗</a>
+      </div>
+
+      <!-- 4 Crisp Linear-style KPI Chips -->
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Direct → PAN 2 Verified</div>
+          <div class="kpi-value muted">0 / 16</div>
+          <div class="kpi-note">0% pass rate on shared frame 0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Through NOMOS Plugin</div>
+          <div class="kpi-value green">3 / 16</div>
+          <div class="kpi-note">Lunar Golf (-9%), Dome (+1.3%), Asphalt (+14%)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Friction Error Reduction</div>
+          <div class="kpi-value">4.5× – 4.7×</div>
+          <div class="kpi-note">Warehouse Concrete &amp; On-Earth Ice Bank</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Exported PAN-3 Pairs</div>
+          <div class="kpi-value">3 Live JSONs</div>
+          <div class="kpi-note">Deterministic (chosen, rejected) reward loop</div>
+        </div>
+      </div>
+
+      <!-- Elevated Hero Video Frame -->
+      <div class="hero-stage">
+        <div class="stage-bar">
+          <div class="stage-dots"><span></span><span></span><span></span></div>
+          <div class="stage-title">Full Story · Source A (Earth Golf) + Source B (Moon Drop) → Frozen Physics Cards → Without vs. With NOMOS</div>
+          <span class="pill pill-green">100% Live FastPAN2</span>
+        </div>
+        <video
+          src="media/videos/LIVE_FULL_STORY_lunar_golf.mp4"
+          poster="media/thumbs/LIVE_FULL_STORY_lunar_golf.jpg"
+          controls autoplay muted loop playsinline
+        ></video>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Interactive Live Comparisons -->
+  <section id="comparisons" class="section border-top">
+    <div class="container">
+      <div class="section-head">
+        <div>
+          <div class="eyebrow">Side-by-Side Live Rollouts</div>
+          <h2>Same User Prompt. Same Frame 0. Same Seed.</h2>
+          <p class="section-sub">
+            Switch between Featured Wins, On-Earth everyday scenes, and Off-World / Hidden-Law tests.
+            Every video below was generated live on <code>reactor/fast-pan2</code> with zero hand-editing.
+          </p>
+        </div>
+        <div class="tabs" id="filter-tabs">
+          <button class="tab active" data-filter="featured">Featured Wins (5)</button>
+          <button class="tab" data-filter="earth">On-Earth (11)</button>
+          <button class="tab" data-filter="offworld">Off-World &amp; Hidden (5)</button>
+          <button class="tab" data-filter="all">All 16</button>
+        </div>
+      </div>
+
+      <!-- Active Single Stage Player -->
+      <div class="featured-player" id="active-stage">
+        <div class="player-meta">
+          <div>
+            <div class="prompt-pill">
+              <span class="prompt-tag">SAME USER PROMPT</span>
+              <span id="stage-prompt">"The astronaut hits the white golf ball toward the flag on the Moon."</span>
+            </div>
+            <h3 id="stage-title">Lunar Golf (Earth Swing + Moon Gravity → Moon Golf)</h3>
+          </div>
+          <div class="compare-badges">
+            <div class="badge-box">
+              <span class="badge-lbl">Direct → PAN 2</span>
+              <span class="pill pill-red" id="stage-vanilla">VIOLATION · 2.40 m/s² (+48%)</span>
+            </div>
+            <div class="badge-box">
+              <span class="badge-lbl">With NOMOS Plugin</span>
+              <span class="pill pill-green" id="stage-nomos">VERIFIED · 1.47 m/s² (-9%)</span>
+            </div>
+          </div>
+        </div>
+        <div class="video-wrap">
+          <video id="stage-video" controls autoplay muted loop playsinline></video>
+        </div>
+      </div>
+
+      <!-- Cool Visual Thumbnail Grid -->
+      <div class="thumb-grid" id="thumb-grid"></div>
+    </div>
+  </section>
+
+  <!-- Section 3: Why PAN 2 Fails (6 Empirical Findings) -->
+  <section id="findings" class="section bg-subtle border-top">
+    <div class="container">
+      <div class="eyebrow">Empirical Diagnosis from Live FastPAN2</div>
+      <h2>If PAN 2 already knows physics, why does it still fail?</h2>
+      <p class="section-sub">
+        Every failure mode below was caught and measured directly in pixels across our 16 live FastPAN2 experiments.
+      </p>
+
+      <div class="findings-grid">
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">01</span>
+            <span class="pill pill-red">+330% error</span>
+          </div>
+          <h3>Training-Data Priors Overpower Rare Combinations</h3>
+          <p>
+            PAN 2 has seen millions of Earth golf swings and carpet putts. Even on the Moon or on polished ice,
+            visual context snaps the 29B renderer back to Earth-golf arcs and high-friction carpet drag (<code>1.93 m/s²</code> vs. <code>0.45 m/s²</code>).
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">02</span>
+            <span class="pill pill-red">PERCEPTUAL_MMDIT</span>
+          </div>
+          <h3>Planner–Renderer Disconnect</h3>
+          <p>
+            On Vanilla Lunar Golf, PAN 2’s own LLM caption explicitly asked for low lunar gravity — yet the
+            29B MMDiT renderer ignored it and rendered <code>g = 2.40 m/s²</code> (+48% error). Knowing physics in text does not guarantee accurate pixels.
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">03</span>
+            <span class="pill pill-amber">4× gravity swing</span>
+          </div>
+          <h3>High Run-to-Run Physical Variance</h3>
+          <p>
+            Running the identical Moon Drop prompt across live seeds swung measured gravity from
+            <code>1.11 m/s²</code> and <code>1.27 m/s²</code> all the way to <code>5.08 m/s²</code>. Without external verification, a single seed cannot be trusted.
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">04</span>
+            <span class="pill pill-amber">Impulse drift</span>
+          </div>
+          <h3>Weak Cause-and-Effect at Contact</h3>
+          <p>
+            Video diffusion models correlate appearance rather than solving contact impulse. We observed clubs barely twitching
+            while balls launched into 4-second arcs, and an astronaut freezing while a dropped ball floated away.
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">05</span>
+            <span class="pill pill-red">2× objects</span>
+          </div>
+          <h3>Object Conservation &amp; Spawning Glitches</h3>
+          <p>
+            On Vanilla Ice Bank and Underwater Toss, FastPAN2 spontaneously spawned a second puck or split a ball
+            at a water reflection mid-clip. NOMOS’s competitor-count quality gate catches and rejects these automatically.
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <span class="card-num">06</span>
+            <span class="pill pill-green">PAN-3 Loop</span>
+          </div>
+          <h3>Honest Verification Beats Pretty Videos</h3>
+          <p>
+            Even with NOMOS grounding, PAN 2’s weights still occasionally break friction or speed limits. NOMOS never fakes a pass:
+            it flags <code>VIOLATION</code> honestly and exports verified wins + violations as <code>(chosen, rejected)</code> preference pairs for PAN 3.
+          </p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Honest 16-Run Audit Table + PAN-3 Pairs -->
+  <section id="benchmark" class="section border-top">
+    <div class="container">
+      <div class="section-head">
+        <div>
+          <div class="eyebrow">Full Transparency · Zero Cherry-Picking</div>
+          <h2>All 16 Live Shared-Frame-0 FastPAN2 Runs</h2>
+          <p class="section-sub">
+            Every live run — including honest <code>VIOLATION</code> and <code>INCONCLUSIVE</code> abstentions —
+            plus downloadable deterministic PAN-3 preference pairs.
+          </p>
+        </div>
+        <div class="pair-pills">
+          <button class="btn btn-light" data-pair="data/LIVE_lunar_golf_pan3_pair.json">Inspect Lunar Golf Pair</button>
+          <button class="btn btn-light" data-pair="data/LIVE_mystery_dome_pan3_pair.json">Inspect Mystery Dome Pair</button>
+          <button class="btn btn-light" data-pair="data/LIVE_wet_asphalt_pan3_pair.json">Inspect Wet Asphalt Pair</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Scenario</th>
+              <th>Domain</th>
+              <th>Target</th>
+              <th>Direct → PAN 2</th>
+              <th>With NOMOS Plugin</th>
+              <th>Video</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Plug In NOMOS in 3 Steps -->
+  <section id="plugin" class="section bg-subtle border-top">
+    <div class="container">
+      <div class="eyebrow">Drop-In Middleware · MIT Open Source</div>
+      <h2>Plug NOMOS into PAN 2 in 3 Steps</h2>
+      <p class="section-sub">
+        Wrap any Reactor <code>PAN2Client</code> (or custom world model) with <code>NOMOSPlugin</code>.
+        Your users send the exact same plain prompt; NOMOS handles Physics Cards, kinematic compilation, and pixel verification.
+      </p>
+
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">Step 1</span>
+            <span>Clone &amp; Install</span>
+            <button class="copy-btn" data-copy="code-1">Copy</button>
+          </div>
+          <pre><code id="code-1">git clone https://github.com/SriVarshini09/NOMOS.git
+cd NOMOS/pan2_physics_transplant
+pip install -r requirements.txt
+export REACTOR_API_KEY="rk_live_..."</code></pre>
+        </div>
+
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">Step 2</span>
+            <span>Drop-In Python Middleware</span>
+            <button class="copy-btn" data-copy="code-2">Copy</button>
+          </div>
+          <pre><code id="code-2">from backend.plugin import NOMOSPlugin
+
+plugin = NOMOSPlugin(max_retries=2)
+res = plugin.generate(
+    user_prompt="Hit the white golf ball toward the flag on the Moon.",
+    scenario_id="lunar_golf",
+    seed=1000,
+)
+print(res.audit.status, res.audit.measured_params)
+# VERIFIED {'g_mps2': 1.468}</code></pre>
+        </div>
+
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">Step 3</span>
+            <span>Launch Studio UI or Run Benchmark</span>
+            <button class="copy-btn" data-copy="code-3">Copy</button>
+          </div>
+          <pre><code id="code-3"># Launch interactive FastAPI + web studio
+uvicorn backend.app:app --port 8000
+
+# Or reproduce the live comparison suite
+PYTHONPATH=. python scripts/run_6_earth_suite.py</code></pre>
+        </div>
+      </div>
+
+      <div class="cta-banner">
+        <div>
+          <h3>Ready to test NOMOS on your own world model?</h3>
+          <p>Full source code, Physics Card library, OpenCV pixel tracker, and live PAN-3 preference-pair exporter.</p>
+        </div>
+        <a class="btn btn-dark btn-lg" href="https://github.com/SriVarshini09/NOMOS" target="_blank" rel="noopener">
+          Open SriVarshini09/NOMOS on GitHub ↗
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div><strong>NOMOS</strong> · Physics Transplant &amp; Verification Plugin for PAN 2</div>
+      <div class="footer-links">
+        <a href="https://github.com/SriVarshini09/NOMOS" target="_blank" rel="noopener">GitHub</a>
+        <a href="data/benchmark.json" target="_blank">Benchmark JSON</a>
+        <a href="#comparisons">Live Videos</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- JSON Modal for PAN-3 Preference Pairs -->
+  <div class="modal-backdrop" id="json-modal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="modal-title">PAN-3 Preference Pair</strong>
+        <div>
+          <a id="modal-download" class="btn btn-light" download>Download JSON</a>
+          <button class="btn btn-dark" id="modal-close">Close</button>
+        </div>
+      </div>
+      <pre><code id="modal-body"></code></pre>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

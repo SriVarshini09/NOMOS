@@ -1,0 +1,31 @@
+{
+  "pair_id": "live-lunar_golf-s1000-verified",
+  "scenario_id": "lunar_golf",
+  "backend": "reactor/fast-pan2",
+  "seed": 1000,
+  "shared_starting_frame": "data/runs/20261213-225711-lunar_golf-transplanted-s1000-5c3f/frame0.png",
+  "target_law": {
+    "g_mps2": 1.62
+  },
+  "chosen": {
+    "run_id": "20261213-225711-lunar_golf-transplanted-s1000-5c3f",
+    "clip": "/runs/20261213-225711-lunar_golf-transplanted-s1000-5c3f/output.mp4",
+    "prompt": "Static camera, zero camera movement. Real Apollo-era lunar surface footage, medium-wide shot. An astronaut in a white spacesuit stands on the left third of the frame on gray lunar dust, holding a golf club over a regulation white golf ball resting at the boots; a 2 m tall white flagstick with a small red flag stands about 3 m to the right. Black sky, harsh sunlight, sharp shadows. 0.0s\u20130.80s: The astronaut takes a gentle, shortened swing (35% of a full Earth swing). 0.80s: The white golf ball leaves the clubface with a launch speed of 2.12 m/s at a launch angle of 60.0 degrees. Under lunar gravity of 1.62 m/s\u00b2 it rises slowly for 1.1 seconds to a high arc, hangs gently at an apex of 1.04 m at 1.93s, drifts down and lands at 3.07s, 2.40 m away. It rebounds with a restitution of 0.55 to 0.31 m, lands again at 4.31s, makes 1 smaller hop, and rolls with a deceleration of 0.41 m/s\u00b2, still rolling slowly toward the flag as the clip ends.",
+    "status": "VERIFIED",
+    "measured_g_mps2": 1.468,
+    "error_pct": -9.39,
+    "fit_r2": 0.99936
+  },
+  "rejected": {
+    "run_id": "20261213-231146-lunar_golf-vanilla-s1000-5351",
+    "clip": "/runs/20261213-231146-lunar_golf-vanilla-s1000-5351/output.mp4",
+    "prompt": "Static camera, zero camera movement. Real Apollo-era lunar surface footage, medium-wide shot. An astronaut in a white spacesuit stands on the left third of the frame on gray lunar dust, holding a golf club over a regulation white golf ball resting at the boots; a 2 m tall white flagstick with a small red flag stands about 3 m to the right. Black sky, harsh sunlight, sharp shadows. The golfer hits the white golf ball toward the flag on the Moon.",
+    "status": "VIOLATION",
+    "fault_source": "PERCEPTUAL_MMDIT",
+    "measured_g_mps2": 2.3999,
+    "error_pct": 48.14,
+    "fit_r2": 0.99823,
+    "first_violation_s": 2.292,
+    "violation_reason": "Measured g = 2.4 m/s\u00b2 vs expected 1.62 m/s\u00b2 (+48%) \u2014 from t=2.29 s. Caption implies the expected 'low' regime \u2014 the renderer did not follow the plan (PERCEPTUAL_MMDIT)."
+  }
+}
