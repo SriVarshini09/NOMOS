@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en" data-resolution="landscape">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400..700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #0d0c0a;
+        --ink: #f4f1ea;
+        --soft: #c9c2b5;
+        --mute: #8a8276;
+        --green: #7ed957;
+        --orange: #f28c38;
+        --cyan: #6fd3e8;
+        --panel: #1c1915;
+        --line: #3a342c;
+        --font-display: "Space Grotesk", Arial, sans-serif;
+        --font-text: "Inter", Arial, sans-serif;
+        --font-mono: "JetBrains Mono", "Courier New", monospace;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: var(--ground); }
+      #root { position: relative; width: 1920px; height: 1080px; overflow: hidden; font-family: var(--font-text); color: var(--ink); }
+      .clip { position: absolute; inset: 0; width: 1920px; height: 1080px; }
+
+      /* starfield: static gradients, drifted by the timeline */
+      #stars { z-index: 0; opacity: 0.55;
+        background:
+          radial-gradient(1.5px 1.5px at 120px 140px, #fff8, transparent),
+          radial-gradient(1px 1px at 380px 820px, #fff6, transparent),
+          radial-gradient(1.5px 1.5px at 640px 300px, #fff7, transparent),
+          radial-gradient(1px 1px at 900px 960px, #fff5, transparent),
+          radial-gradient(2px 2px at 1180px 210px, #fff8, transparent),
+          radial-gradient(1px 1px at 1420px 640px, #fff6, transparent),
+          radial-gradient(1.5px 1.5px at 1700px 380px, #fff7, transparent),
+          radial-gradient(1px 1px at 1830px 900px, #fff5, transparent),
+          radial-gradient(1px 1px at 260px 520px, #fff5, transparent),
+          radial-gradient(1.5px 1.5px at 1560px 90px, #fff7, transparent),
+          radial-gradient(1px 1px at 760px 620px, #fff4, transparent),
+          radial-gradient(1px 1px at 1040px 470px, #fff5, transparent);
+      }
+      .scene { z-index: 2; display: flex; align-items: center; justify-content: center; }
+      .video { z-index: 1; object-fit: cover; }
+      .shade { z-index: 2; background: linear-gradient(180deg, #0d0c0aa0 0%, #0d0c0a40 45%, #0d0c0ad0 100%); }
+
+      .eyebrow { font-family: var(--font-display); font-weight: 700; font-size: 30px; letter-spacing: 8px; text-transform: uppercase; color: var(--cyan); }
+      .display { font-family: var(--font-display); font-weight: 700; letter-spacing: -2px; line-height: 1; }
+
+      /* s1 */
+      #s1 .line { display: flex; gap: 26px; font-size: 100px; }
+      #s1 .w { display: inline-block; }
+
+      /* s2 */
+      #s2 .big { font-size: 230px; color: var(--ink); text-shadow: 0 0 60px #0008; }
+      #s2 .big span { color: var(--orange); }
+
+      /* s3 measurement card */
+      #s3 { align-items: flex-end; justify-content: flex-start; padding: 0 0 160px 120px; }
+      #s3 .card { background: #0d0c0ae6; border: 2px solid var(--line); border-radius: 22px; padding: 40px 52px; width: 760px; }
+      #s3 .label { font-family: var(--font-display); font-weight: 700; letter-spacing: 5px; font-size: 28px; color: var(--mute); margin-bottom: 10px; }
+      #s3 .val { font-size: 150px; color: var(--orange); }
+      #s3 .unit { font-size: 60px; color: var(--orange); margin-left: 12px; }
+      #s3 .vals { position: relative; height: 150px; }
+      #s3 .vals .display { position: absolute; left: 0; top: 0; white-space: nowrap; }
+      #s3 .target { margin-top: 26px; font-size: 40px; color: var(--cyan); font-family: var(--font-display); font-weight: 600; }
+      #stamp3 { position: absolute; right: 150px; top: 170px; border: 8px solid var(--orange); color: var(--orange); border-radius: 18px;
+        padding: 18px 40px; font-family: var(--font-display); font-weight: 700; font-size: 84px; letter-spacing: 4px; background: #0d0c0acc; }
+
+      /* s4 logo */
+      #s4 { flex-direction: column; gap: 26px; }
+      #s4 .meet { font-size: 54px; color: var(--soft); font-family: var(--font-display); font-weight: 500; }
+      #s4 .logo { display: flex; font-size: 300px; gap: 6px; }
+      #s4 .logo span { display: inline-block; }
+      #s4 .rule { width: 1100px; height: 6px; background: linear-gradient(90deg, var(--cyan), var(--green)); transform-origin: left center; }
+      #s4 .sub { font-size: 46px; color: var(--soft); font-family: var(--font-display); }
+
+      /* s5 transplant */
+      #s5 { display: block; }
+      #s5 .title { position: absolute; left: 140px; top: 110px; }
+      #s5 .title .display { font-size: 92px; margin-top: 18px; }
+      .node { position: absolute; background: var(--panel); border: 3px solid var(--line); border-radius: 24px; padding: 30px 36px; }
+      .node .k { font-family: var(--font-display); font-weight: 700; letter-spacing: 4px; font-size: 28px; color: var(--cyan); margin-bottom: 12px; }
+      .node .t { font-family: var(--font-display); font-weight: 600; font-size: 50px; }
+      .node .v { font-size: 32px; color: var(--soft); margin-top: 8px; }
+      #nA { left: 140px; top: 380px; width: 520px; }
+      #nB { left: 140px; top: 640px; width: 520px; }
+      #nC { left: 790px; top: 480px; width: 560px; border-color: var(--cyan); }
+      #nD { left: 1500px; top: 480px; width: 300px; border-color: var(--green); }
+      #nD .k { color: var(--green); }
+      .arrow { position: absolute; height: 10px; background: var(--mute); transform-origin: left center; border-radius: 5px; }
+      .arrowhead { position: absolute; width: 0; height: 0; border-top: 22px solid transparent; border-bottom: 22px solid transparent; border-left: 34px solid var(--mute); }
+      #prompt { position: absolute; left: 140px; top: 920px; width: 1640px; overflow: hidden; font-family: var(--font-mono); font-size: 28px; color: var(--soft); white-space: nowrap; }
+      #prompt b { color: var(--cyan); font-weight: 600; }
+      #promptMask { position: absolute; inset: 0; background: var(--ground); transform-origin: right center; }
+
+      /* s6 stamps */
+      .stamp { position: absolute; border: 8px solid; border-radius: 18px; padding: 14px 34px; font-family: var(--font-display); font-weight: 700;
+        font-size: 70px; letter-spacing: 3px; background: #0d0c0acc; z-index: 3; }
+      #stampBad { left: 250px; top: 250px; color: var(--orange); border-color: var(--orange); }
+      #stampOk { left: 1230px; top: 250px; color: var(--green); border-color: var(--green); }
+
+      /* s7 chips */
+      .chip { position: absolute; left: 50%; bottom: 70px; transform: translateX(-50%); background: #0d0c0ae6; border: 3px solid var(--green);
+        border-radius: 999px; padding: 18px 48px; font-family: var(--font-display); font-weight: 700; font-size: 52px; white-space: nowrap; z-index: 3; }
+      .chip span { color: var(--green); }
+
+      /* s8 scoreboard */
+      #s8 { background: var(--green); color: var(--ground); flex-direction: column; justify-content: center; align-items: flex-start; padding: 0 160px; }
+      #s8 .eyebrow { color: var(--ground); }
+      #s8 .row { display: flex; gap: 220px; margin-top: 30px; }
+      #s8 .num { display: flex; align-items: baseline; font-size: 300px; color: var(--ground); }
+      #s8 .of { font-size: 140px; margin-left: 24px; }
+      #s8 .cap { font-family: var(--font-display); font-weight: 600; font-size: 56px; margin-top: 10px; }
+      #s8 .roll { height: 300px; overflow: hidden; display: inline-block; }
+      #s8 .rollcol { display: flex; flex-direction: column; }
+      #s8 .rollcol div { height: 300px; line-height: 300px; }
+      #s8 .foot { margin-top: 70px; font-size: 44px; font-family: var(--font-display); font-weight: 500; border-top: 4px solid #4f8f32; padding-top: 30px; width: 1600px; }
+
+      /* s9 end */
+      #s9 { flex-direction: column; gap: 30px; }
+      #s9 .logo { font-size: 240px; }
+      #s9 .tag { font-size: 64px; font-family: var(--font-display); font-weight: 500; color: var(--soft); }
+      #s9 .url { font-size: 46px; color: var(--cyan); font-family: var(--font-display); font-weight: 600; margin-top: 30px; }
+      #fadeout { z-index: 9; background: #000; opacity: 0; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="43" data-width="1920" data-height="1080">
+
+      <div id="stars" class="clip" data-start="0" data-duration="43" data-track-index="0"></div>
+
+      <!-- 1. hook -->
+      <div id="s1" class="clip scene" data-start="0" data-duration="3.2" data-track-index="1">
+        <div class="line display">
+          <span class="w">World</span><span class="w">models</span><span class="w">can</span><span class="w">render</span><span class="w" style="color:var(--cyan)">anything.</span>
+        </div>
+      </div>
+
+      <!-- 2-3. plain PAN 2 footage -->
+      <video id="vPlain" class="clip video" src="assets/golf_plain.mp4" data-start="3.2" data-duration="8.8" data-media-start="0" muted playsinline data-track-index="2"></video>
+      <div id="shade23" class="clip shade" data-start="3.2" data-duration="8.8" data-track-index="3"></div>
+      <div id="s2" class="clip scene" data-start="3.2" data-duration="2.8" data-track-index="4">
+        <p class="big display">Except <span>physics.</span></p>
+      </div>
+      <div id="s3" class="clip scene" data-start="6.0" data-duration="6.0" data-track-index="4">
+        <div class="card">
+          <p class="label">MEASURED GRAVITY · PLAIN PAN 2</p>
+          <div class="vals">
+            <p id="v0" class="display"><span class="val">0.00</span><span class="unit">m/s²</span></p>
+            <p id="v1" class="display"><span class="val">0.86</span><span class="unit">m/s²</span></p>
+            <p id="v2" class="display"><span class="val">1.63</span><span class="unit">m/s²</span></p>
+            <p id="v3" class="display"><span class="val">2.40</span><span class="unit">m/s²</span></p>
+          </div>
+          <p class="target">Moon: 1.62 m/s²</p>
+        </div>
+        <div id="stamp3">+48% · VIOLATION</div>
+      </div>
+
+      <!-- 4. logo -->
+      <div id="s4" class="clip scene" data-start="12.0" data-duration="3.0" data-track-index="1">
+        <p class="meet">Meet</p>
+        <div class="logo display"><span>N</span><span>O</span><span>M</span><span>O</span><span>S</span></div>
+        <div class="rule"></div>
+        <p class="sub">physics plugin for PAN 2</p>
+      </div>
+
+      <!-- 5. transplant -->
+      <div id="s5" class="clip scene" data-start="15.0" data-duration="6.0" data-track-index="1">
+        <div class="title"><p class="eyebrow">The physics transplant</p><p class="display">Measure. Freeze. Compose.</p></div>
+        <div id="nA" class="node"><p class="k">SOURCE A</p><p class="t">Earth golf clip</p><p class="v">swing, bounce e = 0.55</p></div>
+        <div id="nB" class="node"><p class="k">SOURCE B</p><p class="t">Moon drop clip</p><p class="v">gravity 1.62 m/s²</p></div>
+        <div id="aAB" class="arrow" style="left:690px; top:595px; width:60px;"></div>
+        <div id="hAB" class="arrowhead" style="left:748px; top:578px;"></div>
+        <div id="nC" class="node"><p class="k">PHYSICS CARDS</p><p class="t">Timed script</p><p class="v">launch, apex, landing, bounce</p></div>
+        <div id="aCD" class="arrow" style="left:1380px; top:595px; width:80px;"></div>
+        <div id="hCD" class="arrowhead" style="left:1458px; top:578px;"></div>
+        <div id="nD" class="node"><p class="k">PAN 2</p><p class="t">Renders</p><p class="v">and NOMOS checks every frame</p></div>
+        <div id="prompt">0.80 s: leaves the club at <b>2.12 m/s, 60°</b> · apex <b>1.04 m at 1.93 s</b> · lands <b>3.07 s, 2.40 m away</b><div id="promptMask" data-layout-allow-occlusion></div></div>
+      </div>
+
+      <!-- 6. comparison -->
+      <video id="vCompare" class="clip video" src="assets/golf_compare.mp4" data-start="21.0" data-duration="7.5" data-media-start="0" muted playsinline data-track-index="2"></video>
+      <div id="s6" class="clip" data-start="21.0" data-duration="7.5" data-track-index="4">
+        <div id="stampBad" class="stamp">VIOLATION</div>
+        <div id="stampOk" class="stamp">VERIFIED</div>
+      </div>
+
+      <!-- 7. quick cuts -->
+      <video id="vDome" class="clip video" src="assets/dome.mp4" data-start="28.5" data-duration="2.7" data-media-start="0" muted playsinline data-track-index="2"></video>
+      <div id="s7a" class="clip" data-start="28.5" data-duration="2.7" data-track-index="4"><div class="chip">Hidden gravity · <span>1% off · VERIFIED</span></div></div>
+      <video id="vAsphalt" class="clip video" src="assets/asphalt.mp4" data-start="31.2" data-duration="2.8" data-media-start="0" muted playsinline data-track-index="2"></video>
+      <div id="s7b" class="clip" data-start="31.2" data-duration="2.8" data-track-index="4"><div class="chip">Real friction · <span>14% off · VERIFIED</span></div></div>
+
+      <!-- 8. scoreboard -->
+      <div id="s8" class="clip scene" data-start="34.0" data-duration="4.5" data-track-index="1">
+        <p class="eyebrow">16 live FastPAN2 runs</p>
+        <div class="row">
+          <div><div class="num display"><span>0</span><span class="of">/ 16</span></div><p class="cap">plain PAN 2</p></div>
+          <div><div class="num display"><span class="roll"><span id="rollcol" class="rollcol" data-layout-allow-overflow><div>0</div><div>1</div><div>2</div><div>3</div></span></span><span class="of">/ 16</span></div><p class="cap">with NOMOS</p></div>
+        </div>
+        <p class="foot">5 untrackable · 2 worse · all reported</p>
+      </div>
+
+      <!-- 9. end -->
+      <div id="s9" class="clip scene" data-start="38.5" data-duration="4.5" data-track-index="1">
+        <p class="logo display">NOMOS</p>
+        <p class="tag">Physics you can measure.</p>
+        <p class="url">github.com/SriVarshini09/NOMOS</p>
+      </div>
+      <div id="fadeout" data-layout-allow-occlusion class="clip" data-start="38.5" data-duration="4.5" data-track-index="5"></div>
+
+      <!-- audio -->
+      <audio id="music" src="assets/music.wav" data-start="0" data-duration="43" data-volume="1.0"></audio>
+      <audio id="vo1" src="assets/vo-t1.wav" data-start="0.4" data-duration="2.03" data-volume="1.4"></audio>
+      <audio id="vo2" src="assets/vo-t2.wav" data-start="3.45" data-duration="1.14" data-volume="1.4"></audio>
+      <audio id="vo3" src="assets/vo-t3.wav" data-start="6.3" data-duration="5.29" data-volume="1.4"></audio>
+      <audio id="vo4" src="assets/vo-t4.wav" data-start="12.5" data-duration="0.95" data-volume="1.4"></audio>
+      <audio id="vo5" src="assets/vo-t5.wav" data-start="15.4" data-duration="4.02" data-volume="1.4"></audio>
+      <audio id="vo6" src="assets/vo-t6.wav" data-start="21.4" data-duration="4.12" data-volume="1.4"></audio>
+      <audio id="vo7" src="assets/vo-t7.wav" data-start="28.8" data-duration="3.65" data-volume="1.4"></audio>
+      <audio id="vo8" src="assets/vo-t8.wav" data-start="34.3" data-duration="3.98" data-volume="1.4"></audio>
+      <audio id="vo9" src="assets/vo-t9.wav" data-start="39.0" data-duration="2.17" data-volume="1.4"></audio>
+    </div>
+    <script>
+      const tl = gsap.timeline({ paused: true });
+      const E = "power3.out";
+
+      // background drift
+      tl.fromTo("#stars", { x: 0, y: 0 }, { x: -120, y: -40, duration: 43, ease: "none" }, 0);
+
+      // 1. hook: words rise out of blur
+      tl.fromTo("#s1 .w:not(:first-child)", { opacity: 0, y: 60, filter: "blur(14px)" },
+        { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.5, ease: E, stagger: 0.28 }, 0.25);
+      tl.to("#s1 .line", { scale: 1.06, duration: 3.0, ease: "none" }, 0.2);
+
+      // 2. slam + shake
+      tl.fromTo("#vPlain", { scale: 1.12 }, { scale: 1.0, duration: 8.8, ease: "none" }, 3.2);
+      tl.fromTo("#s2 .big", { opacity: 0, scale: 1.6, filter: "blur(10px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.28, ease: "power4.out" }, 3.3);
+      tl.to("#s2 .big", { x: -14, duration: 0.05 }, 3.6)
+        .to("#s2 .big", { x: 12, duration: 0.05 }, 3.65)
+        .to("#s2 .big", { x: -8, duration: 0.05 }, 3.7)
+        .to("#s2 .big", { x: 0, duration: 0.05 }, 3.75);
+      tl.to("#s2 .big", { opacity: 0, y: -40, duration: 0.35, ease: "power2.in" }, 5.6);
+      tl.fromTo("#shade23", { opacity: 1 }, { opacity: 0.55, duration: 1.0 }, 5.6);
+
+      // 3. measurement card + counter steps + stamp
+      tl.fromTo("#s3 .card", { opacity: 0, x: -80 }, { opacity: 1, x: 0, duration: 0.5, ease: E }, 6.1);
+      ["#v0", "#v1", "#v2", "#v3"].forEach((id, i) => {
+        tl.fromTo(id, { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.18, ease: E }, 6.6 + i * 0.45);
+        if (i < 3) tl.to(id, { opacity: 0, y: -30, duration: 0.18 }, 6.6 + (i + 1) * 0.45);
+      });
+      tl.fromTo("#s3 .target", { opacity: 0 }, { opacity: 1, duration: 0.4 }, 8.3);
+      tl.fromTo("#stamp3", { opacity: 0, scale: 2.2, rotation: -14 },
+        { opacity: 1, scale: 1, rotation: -6, duration: 0.3, ease: "back.out(2)" }, 9.3);
+      tl.to(["#s3 .card", "#stamp3"], { opacity: 0, duration: 0.3 }, 11.6);
+
+      // 4. logo reveal
+      tl.fromTo("#s4 .meet", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.35, ease: E }, 12.2);
+      tl.fromTo("#s4 .logo span", { opacity: 0, y: 120, scale: 0.6 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.45, ease: "back.out(1.7)", stagger: 0.08 }, 12.45);
+      tl.fromTo("#s4 .rule", { scaleX: 0 }, { scaleX: 1, duration: 0.5, ease: "power2.inOut" }, 12.6);
+      tl.fromTo("#s4 .sub", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: E }, 12.75);
+      tl.to("#s4", { opacity: 0, scale: 1.05, duration: 0.2 }, 14.8);
+
+      // 5. transplant diagram
+      tl.fromTo("#s5 .title", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.4, ease: E }, 15.05);
+      tl.fromTo("#nA", { opacity: 0, x: -120 }, { opacity: 1, x: 0, duration: 0.45, ease: E }, 15.4);
+      tl.fromTo("#nB", { opacity: 0, x: -120 }, { opacity: 1, x: 0, duration: 0.45, ease: E }, 15.7);
+      tl.fromTo("#aAB", { scaleX: 0 }, { scaleX: 1, duration: 0.3 }, 16.3);
+      tl.fromTo("#hAB", { opacity: 0 }, { opacity: 1, duration: 0.15 }, 16.55);
+      tl.fromTo("#nC", { opacity: 0, scale: 0.85 }, { opacity: 1, scale: 1, duration: 0.45, ease: "back.out(1.6)" }, 16.6);
+      tl.fromTo("#aCD", { scaleX: 0 }, { scaleX: 1, duration: 0.3 }, 17.4);
+      tl.fromTo("#hCD", { opacity: 0 }, { opacity: 1, duration: 0.15 }, 17.65);
+      tl.fromTo("#nD", { opacity: 0, scale: 0.85 }, { opacity: 1, scale: 1, duration: 0.45, ease: "back.out(1.6)" }, 17.7);
+      tl.fromTo("#promptMask", { scaleX: 1 }, { scaleX: 0, duration: 1.6, ease: "none" }, 18.3);
+      tl.to("#s5", { opacity: 0, duration: 0.3 }, 20.7);
+
+      // 6. comparison with stamps
+      tl.fromTo("#vCompare", { opacity: 0, scale: 1.04 }, { opacity: 1, scale: 1, duration: 0.5, ease: E }, 21.0);
+      tl.fromTo("#stampBad", { opacity: 0, scale: 2, rotation: -12 },
+        { opacity: 1, scale: 1, rotation: -6, duration: 0.3, ease: "back.out(2)" }, 25.0);
+      tl.fromTo("#stampOk", { opacity: 0, scale: 2, rotation: 12 },
+        { opacity: 1, scale: 1, rotation: 5, duration: 0.3, ease: "back.out(2)" }, 25.8);
+
+      // 7. quick cuts
+      tl.fromTo("#vDome", { scale: 1.08 }, { scale: 1, duration: 2.7, ease: "none" }, 28.5);
+      tl.fromTo("#s7a .chip", { opacity: 0, y: 40 }, { opacity: 1, y: 0, duration: 0.3, ease: E }, 28.8);
+      tl.fromTo("#vAsphalt", { scale: 1.08 }, { scale: 1, duration: 2.8, ease: "none" }, 31.2);
+      tl.fromTo("#s7b .chip", { opacity: 0, y: 40 }, { opacity: 1, y: 0, duration: 0.3, ease: E }, 31.4);
+
+      // 8. scoreboard
+      tl.fromTo("#s8", { opacity: 0, y: 1080 }, { opacity: 1, y: 0, duration: 0.45, ease: "power4.out" }, 34.0);
+      tl.fromTo("#rollcol", { y: 0 }, { y: -900, duration: 1.0, ease: "power2.inOut" }, 34.7);
+      tl.fromTo("#s8 .foot", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.3, ease: E }, 35.5);
+      tl.to("#s8", { opacity: 0, duration: 0.3 }, 38.2);
+
+      // 9. end card
+      tl.fromTo("#s9 .logo", { opacity: 0, scale: 0.8, filter: "blur(12px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.6, ease: E }, 38.6);
+      tl.fromTo("#s9 .tag", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.45, ease: E }, 39.3);
+      tl.fromTo("#s9 .url", { opacity: 0 }, { opacity: 1, duration: 0.45 }, 40.0);
+      tl.fromTo("#fadeout", { opacity: 0 }, { opacity: 1, duration: 1.0, ease: "none" }, 42.0);
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

@@ -310,7 +310,7 @@ print(res.audit.status, res.audit.measured_params)
             <button class="copy-btn" data-copy="code-3">Copy</button>
           </div>
           <pre><code id="code-3"># Launch interactive FastAPI + web studio
-uvicorn backend.app:app --port 8000
+python -m uvicorn backend.server:app --port 8000
 
 # Or reproduce the live comparison suite
 PYTHONPATH=. python scripts/run_6_earth_suite.py</code></pre>
